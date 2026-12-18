@@ -7,13 +7,15 @@
 // ============================================================
 
 import type { EDFHeader, EDFSignal, PLDData, PLDSummary } from '../types';
+import { deriveRecordCount } from './record-count';
+import { flowToLitresPerMinuteFactor, volumeToMillilitresFactor } from './flow-units';
 
 // ── Channel label matchers ──────────────────────────────────
 // Each channel has multiple label variants across ResMed models.
 // Matching is case-insensitive.
 
 interface ChannelMatcher {
-  key: keyof Omit<PLDData, 'samplingRate' | 'durationSeconds' | 'startTime'>;
+  key: keyof Omit<PLDData, 'samplingRate' | 'durationSeconds' | 'startTime' | 'leakUnitUnknown'>;
   patterns: string[];
   /** Unit conversion factor: multiply raw physical value by this */
   conversionFactor?: number;
@@ -113,6 +115,20 @@ function matchChannel(label: string): ChannelMatcher | null {
   return null;
 }
 
+/**
+ * Factor that turns a leak channel's declared unit into L/min: 60 for L/s,
+ * 1 for L/min, null when the unit text is blank or names neither (#1139).
+ * parsePLD uses the null to tell an unknown unit from a known one. The
+ * conversion of a known unit comes from flowToLitresPerMinuteFactor (#1138),
+ * which also reads ml/s and ml/min as millilitres.
+ */
+function leakUnitFactor(physicalDimension: string): number | null {
+  const unit = physicalDimension.toLowerCase().trim();
+  if (unit.includes('/s')) return 60;
+  if (unit.includes('/min') || unit.includes('/m')) return 1;
+  return null;
+}
+
 // ── EDF header parsing helpers (reused from edf-parser.ts patterns) ──
 
 function readField(buffer: ArrayBuffer, decoder: TextDecoder, offset: number, length: number): string {
@@ -162,7 +178,10 @@ export function parsePLD(buffer: ArrayBuffer, _filePath: string): PLDData | null
     return null;
   }
 
-  if (header.numSignals === 0 || header.numDataRecords === 0) {
+  // header.numDataRecords is not checked here: a `-1`/0/stale-low header (the
+  // EDF spec's "unknown", allowed mid-recording) is repaired from the file
+  // size below (#1018 mechanism 1) rather than dropping the whole file.
+  if (header.numSignals === 0) {
     return null;
   }
 
@@ -258,13 +277,27 @@ export function parsePLD(buffer: ArrayBuffer, _filePath: string): PLDData | null
 
   const mappings: ChannelMapping[] = [];
   const usedKeys = new Set<string>();
+  let leakUnitUnknown = false;
 
   for (let i = 0; i < n; i++) {
     const sig = signals[i]!;
     const matcher = matchChannel(sig.label);
     if (matcher && !usedKeys.has(matcher.key)) {
-      mappings.push({ signalIndex: i, matcher, signal: sig });
       usedKeys.add(matcher.key);
+      // Leak goes into `leak` (L/min) only when the header gives a per-second
+      // or per-minute unit (L/s, L/min, ml/s, ml/min).
+      // A blank or unknown unit is not guessed from the channel's range
+      // (#1139): the range is the recording scale, not the night's leak, so
+      // it cannot tell L/s from L/min. Such a channel is read as recorded,
+      // with no conversion either way, into `leakUnitUnknown`, which the
+      // Daily view charts as "unit unknown". It never reaches `leak`, so
+      // computePLDSummary, the waveform stats and every L/min threshold
+      // never see it.
+      if (matcher.key === 'leak' && leakUnitFactor(sig.physicalDimension) === null) {
+        leakUnitUnknown = true;
+        console.warn(`[pld] leak channel declared unit "${sig.physicalDimension.trim()}", shown as recorded, unit unknown`);
+      }
+      mappings.push({ signalIndex: i, matcher, signal: sig });
     }
   }
 
@@ -275,18 +308,32 @@ export function parsePLD(buffer: ArrayBuffer, _filePath: string): PLDData | null
   // --- Validate buffer size ---
   const samplesPerRecord = signals.reduce((sum, s) => sum + s.numSamples, 0);
   const bytesPerRecord = samplesPerRecord * 2;
-  const expectedBytes = header.headerBytes + header.numDataRecords * bytesPerRecord;
 
   let actualNumRecords = header.numDataRecords;
-  if (buffer.byteLength < expectedBytes) {
-    const availableDataBytes = buffer.byteLength - header.headerBytes;
-    const completeRecords = bytesPerRecord > 0
-      ? Math.floor(availableDataBytes / bytesPerRecord)
-      : 0;
-    if (completeRecords === 0) {
-      return null; // Truncated beyond usability
+  const { count: derivedCount, repaired } = deriveRecordCount(
+    header.numDataRecords,
+    buffer.byteLength,
+    header.headerBytes,
+    bytesPerRecord
+  );
+
+  if (repaired) {
+    if (derivedCount === 0) {
+      return null; // Header undercounted and the file holds no data either
     }
-    actualNumRecords = completeRecords;
+    actualNumRecords = derivedCount;
+  } else {
+    const expectedBytes = header.headerBytes + header.numDataRecords * bytesPerRecord;
+    if (buffer.byteLength < expectedBytes) {
+      const availableDataBytes = buffer.byteLength - header.headerBytes;
+      const completeRecords = bytesPerRecord > 0
+        ? Math.floor(availableDataBytes / bytesPerRecord)
+        : 0;
+      if (completeRecords === 0) {
+        return null; // Truncated beyond usability
+      }
+      actualNumRecords = completeRecords;
+    }
   }
 
   // Guard against corrupted headers producing excessive allocation.
@@ -304,7 +351,7 @@ export function parsePLD(buffer: ArrayBuffer, _filePath: string): PLDData | null
 
   // --- Precompute scaling factors for each mapped channel ---
   interface ChannelReader {
-    key: keyof Omit<PLDData, 'samplingRate' | 'durationSeconds' | 'startTime'>;
+    key: keyof Omit<PLDData, 'samplingRate' | 'durationSeconds' | 'startTime' | 'leakUnitUnknown'>;
     signalIndex: number;
     data: Float32Array;
     scale: number;
@@ -323,27 +370,19 @@ export function parsePLD(buffer: ArrayBuffer, _filePath: string): PLDData | null
     // Determine conversion factor
     let convFactor = m.matcher.conversionFactor ?? 1;
 
-    // Leak: detect unit and convert L/s -> L/min
-    if (m.matcher.key === 'leak') {
-      const unit = sig.physicalDimension.toLowerCase().trim();
-      const isPerSecond = unit.includes('/s');
-      const isPerMinute = unit.includes('/min') || unit.includes('/m');
-      if (isPerSecond || (!isPerMinute && Math.abs(sig.physicalMax) < 5)) {
-        convFactor = 60; // L/s -> L/min
+    // Leak: detect unit and convert to L/min (L/s, ml/s and ml/min included).
+    // An unknown unit keeps factor 1: values as recorded (see above, #1139).
+    if (m.matcher.key === 'leak' && !leakUnitUnknown) {
+      const leakFactor = flowToLitresPerMinuteFactor(sig.physicalDimension, sig.physicalMax, 5);
+      if (leakFactor !== 1) {
+        convFactor = leakFactor;
       }
     }
 
     // Tidal volume: detect unit and convert L -> mL
     if (m.matcher.key === 'tidalVolume') {
-      const unit = sig.physicalDimension.toLowerCase().trim();
-      if (unit === 'l' || unit === 'litre' || unit === 'liter') {
-        convFactor = 1000; // L -> mL
-      } else if (unit === 'ml' || unit === 'milliliter') {
-        convFactor = 1; // already mL
-      } else if (Math.abs(sig.physicalMax) < 5) {
-        // Heuristic: if max < 5, values are likely in litres
-        convFactor = 1000;
-      }
+      // Exact litre/millilitre labels, otherwise max < 5 is read as litres
+      convFactor = volumeToMillilitresFactor(sig.physicalDimension, sig.physicalMax);
     }
 
     return {
@@ -400,7 +439,9 @@ export function parsePLD(buffer: ArrayBuffer, _filePath: string): PLDData | null
   };
 
   for (const reader of readers) {
-    result[reader.key] = reader.data;
+    // An unknown-unit leak goes to its own field, never to `leak` (#1139).
+    if (reader.key === 'leak' && leakUnitUnknown) result.leakUnitUnknown = reader.data;
+    else result[reader.key] = reader.data;
   }
 
   return result;
@@ -433,6 +474,9 @@ function sortFloat32(arr: Float32Array): Float32Array {
 /**
  * Compute PLDSummary from raw PLDData.
  * This produces the small, serializable summary that gets persisted.
+ * Leak reads `pld.leak` (L/min) only. A leak of unknown unit
+ * (`pld.leakUnitUnknown`, #1139) is never summarised, so it stays out of the
+ * night summary and the community data contribution, which assume L/min.
  */
 export function computePLDSummary(pld: PLDData): PLDSummary {
   const sampleCount = pld.leak?.length ?? pld.snore?.length ?? pld.fflIndex?.length ??

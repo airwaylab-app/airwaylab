@@ -4,6 +4,19 @@
 // ============================================================
 
 import type { EDFHeader, EDFSignal, EDFFile } from '../types';
+import { deriveRecordCount } from './record-count';
+import { flowToLitresPerMinuteFactor } from './flow-units';
+
+/**
+ * Prefix of the Error thrown by parseEDF when a BRP file's header AND file
+ * size both confirm zero data records (#1018 mechanism 1, not recoverable).
+ * Exported as the single stable marker other callers key off, instead of
+ * re-matching this prose: workers/analysis-worker.ts's postParseFailure
+ * classifies its zero_sample_session checkpoint off it. A header-only -1/0
+ * file is a normal machine artefact, so this is NOT surfaced in the analyze
+ * page's incomplete-data banner (Sentry + device diagnostics only).
+ */
+export const ZERO_SAMPLE_EDF_ERROR_PREFIX = 'Zero-sample EDF file';
 
 /**
  * Thrown when an EDF file fails structural input validation (e.g. an
@@ -21,13 +34,51 @@ export class EDFValidationError extends Error {
 }
 
 /**
- * Parse an EDF file from an ArrayBuffer.
- * Returns header, signal metadata, flow data (Float32Array), optional pressure data,
- * optional resp event data (BiPAP trigger/cycle markers), sampling rate, duration,
- * and recording date.
+ * Index of the flow channel among the signal labels, or -1. One predicate for
+ * parseEDF and parseEDFHeader so the two can never disagree on what counts as
+ * flow.
  */
-export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
-  const view = new DataView(buffer);
+export function findFlowSignalIndex(signals: ReadonlyArray<{ label: string }>): number {
+  return signals.findIndex((s) => {
+    const label = s.label.toLowerCase();
+    return (
+      label.includes('flow') ||
+      label.includes('flw') ||
+      label.includes('vent') ||
+      label.includes('affl')
+    );
+  });
+}
+
+function noFlowSignalMessage(signals: ReadonlyArray<{ label: string }>): string {
+  const signalLabels = signals.map((s) => `"${s.label.trim()}"`).join(', ');
+  return `No flow signal found in EDF file. Signal labels: ${signalLabels}`;
+}
+
+/**
+ * The factor parseEDF applies to a flow channel to reach L/min: ×60 for L/s,
+ * 1 when already L/min, and the millilitre equivalents for ml/s or ml/min. One predicate so a caller that must redo
+ * flow math in a different domain (fp-parser.ts's raw-domain leak correction)
+ * applies the exact same unit decision parseEDF made, rather than a second
+ * copy of this heuristic that can drift from it.
+ */
+export function flowUnitConversionFactor(flowSignal: Pick<EDFSignal, 'physicalDimension' | 'physicalMax'>): number {
+  return flowToLitresPerMinuteFactor(flowSignal.physicalDimension, flowSignal.physicalMax, 10);
+}
+
+/**
+ * Header-only parse: the fixed 256-byte header, its validation guards, the
+ * recording start timestamp and the signal labels, without touching a single
+ * sample. Rejects a file with no flow channel with the same error parseEDF
+ * raises, so the worker can fail a wrong-channel card up front as before. Cheap enough to
+ * run over every file up front, which lets the worker group files into nights
+ * BEFORE decoding their samples (#531, #766): peak memory then scales with one
+ * night instead of the whole import window. parseEDF delegates to this, so the
+ * two can never disagree on a header field or a date.
+ */
+export function parseEDFHeader(
+  buffer: ArrayBuffer
+): { header: EDFHeader; recordingDate: Date; signalLabels: string[] } {
   const decoder = new TextDecoder('ascii');
 
   // --- Fixed header (256 bytes) ---
@@ -80,6 +131,35 @@ export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
     parseInt(dateParts[0] || '1'),
     ...parseTime(header.startTime)
   );
+
+  // Signal labels sit first in the per-signal block (16 bytes each), so the
+  // flow-channel check needs nothing beyond the header bytes.
+  const signalLabels: string[] = [];
+  for (let i = 0; i < header.numSignals; i++) {
+    signalLabels.push(readField(buffer, decoder, 256 + i * 16, 16));
+  }
+  const labelled = signalLabels.map((label) => ({ label }));
+  if (findFlowSignalIndex(labelled) === -1) {
+    throw new Error(noFlowSignalMessage(labelled));
+  }
+
+  return { header, recordingDate, signalLabels };
+}
+
+/**
+ * Parse an EDF file from an ArrayBuffer.
+ * Returns header, signal metadata, flow data (Float32Array), optional pressure data,
+ * optional resp event data (BiPAP trigger/cycle markers), sampling rate, duration,
+ * and recording date.
+ */
+export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
+  const view = new DataView(buffer);
+  const decoder = new TextDecoder('ascii');
+
+  // Fixed header, its validation guards and the recording date live in
+  // parseEDFHeader so the worker can read them without decoding samples
+  // (#531, #766). Same bytes, same checks, same Date: the two cannot diverge.
+  const { header, recordingDate } = parseEDFHeader(buffer);
 
   // --- Per-signal headers ---
   let offset = 256;
@@ -148,22 +228,17 @@ export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
 
   // --- Find flow and pressure signal indices ---
   // Match known flow signal label variants across ResMed firmware generations.
-  const flowIdx = signals.findIndex((s) => {
-    const label = s.label.toLowerCase();
-    return (
-      label.includes('flow') ||
-      label.includes('flw') ||
-      label.includes('vent') ||
-      label.includes('affl')
-    );
-  });
+  const flowIdx = findFlowSignalIndex(signals);
 
   if (flowIdx === -1) {
-    const signalLabels = signals.map((s) => `"${s.label.trim()}"`).join(', ');
-    throw new Error(`No flow signal found in EDF file. Signal labels: ${signalLabels}`);
+    throw new Error(noFlowSignalMessage(signals));
   }
 
   const pressIdx = signals.findIndex((s) => s.label.toLowerCase().includes('press'));
+
+  // Total-leak channel (e.g. Fisher & Paykel SleepStyle "Leak") — generic,
+  // decoded with the same physical-unit gain formula as pressure below.
+  const leakIdx = signals.findIndex((s) => s.label.toLowerCase().includes('leak'));
 
   // BiPAP trigger/cycle event channel (AirCurve 10 VAuto, S, ST-A)
   const respEventIdx = signals.findIndex((s) => {
@@ -197,42 +272,94 @@ export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
   // --- Validate buffer size ---
   const samplesPerRecord = signals.reduce((sum, s) => sum + s.numSamples, 0);
   const bytesPerRecord = samplesPerRecord * 2;
-  const expectedBytes = header.headerBytes + header.numDataRecords * bytesPerRecord;
   let truncated = false;
+  let repaired = false;
   let actualNumRecords = header.numDataRecords;
 
-  if (buffer.byteLength < expectedBytes) {
-    // Calculate how many COMPLETE data records fit in the actual buffer
-    const availableDataBytes = buffer.byteLength - header.headerBytes;
-    const completeRecords = bytesPerRecord > 0
-      ? Math.floor(availableDataBytes / bytesPerRecord)
-      : 0;
+  // The header's numDataRecords is `-1` ("unknown", allowed mid-recording by
+  // the EDF spec), 0/non-numeric (already coerced to 0 above), or stale-low:
+  // derive the real count from the file size instead of silently returning a
+  // zero/short-sample session (#1018 mechanism 1).
+  const { count: derivedCount, repaired: needsRepair } = deriveRecordCount(
+    header.numDataRecords,
+    buffer.byteLength,
+    header.headerBytes,
+    bytesPerRecord
+  );
 
-    if (completeRecords === 0) {
+  if (needsRepair) {
+    if (derivedCount === 0) {
       throw new Error(
-        `Truncated EDF file: expected ${expectedBytes} bytes but got ${buffer.byteLength} (zero complete data records)`
+        `${ZERO_SAMPLE_EDF_ERROR_PREFIX}: header record count is unknown or zero and the file holds no complete data records`
       );
     }
+    actualNumRecords = derivedCount;
+    repaired = true;
+  } else {
+    const expectedBytes = header.headerBytes + header.numDataRecords * bytesPerRecord;
+    if (buffer.byteLength < expectedBytes) {
+      // Calculate how many COMPLETE data records fit in the actual buffer
+      const availableDataBytes = buffer.byteLength - header.headerBytes;
+      const completeRecords = bytesPerRecord > 0
+        ? Math.floor(availableDataBytes / bytesPerRecord)
+        : 0;
 
-    // Parse available complete records instead of throwing
-    truncated = true;
-    actualNumRecords = completeRecords;
+      if (completeRecords === 0) {
+        throw new Error(
+          `Truncated EDF file: expected ${expectedBytes} bytes but got ${buffer.byteLength} (zero complete data records)`
+        );
+      }
+
+      // Parse available complete records instead of throwing
+      truncated = true;
+      actualNumRecords = completeRecords;
+    }
   }
 
   // --- Read data records ---
   const actualFlowSamples = actualNumRecords * flowSignal.numSamples;
+
+  // Guard against a corrupted header producing an excessive flow allocation
+  // (the gap behind closed issue #23 — a raw V8 RangeError instead of a
+  // descriptive error). BRP/FLW flow is fixed at 25 Hz throughout this codebase
+  // (glasgow-index.ts MILLIS_PER_SAMPLE=40, settings-engine.ts's "25Hz BRP
+  // flow"), and the parser's own real-fixture test asserts a single session
+  // stays under 14h. 48h of continuous 25Hz recording — over 3x that ceiling —
+  // is already far beyond any physically plausible single BRP/FLW file:
+  // 25 samples/s * 48h * 3600s/h = 4,320,000; rounded up for headroom.
+  const MAX_FLOW_SAMPLES_PER_CHANNEL = 5_000_000;
+  if (actualFlowSamples > MAX_FLOW_SAMPLES_PER_CHANNEL) {
+    throw new EDFValidationError(
+      `Invalid EDF flow signal in ${filePath}: channel '${flowSignal.label.trim()}' would require ` +
+        `${actualFlowSamples} samples (actualNumRecords=${actualNumRecords} x numSamples=${flowSignal.numSamples}), ` +
+        `exceeding the ${MAX_FLOW_SAMPLES_PER_CHANNEL} allocation cap. File rejected as a corrupt/malformed header.`
+    );
+  }
+
   const actualPressureSamples =
     pressIdx >= 0 ? actualNumRecords * signals[pressIdx]!.numSamples : 0;
   const actualRespEventSamples =
     respEventIdx >= 0 ? actualNumRecords * signals[respEventIdx]!.numSamples : 0;
+  const actualLeakSamples =
+    leakIdx >= 0 ? actualNumRecords * signals[leakIdx]!.numSamples : 0;
   const flowData = new Float32Array(actualFlowSamples);
   const pressureData: Float32Array | null = pressIdx >= 0 ? new Float32Array(actualPressureSamples) : null;
   const respEventData: Float32Array | null = respEventIdx >= 0 ? new Float32Array(actualRespEventSamples) : null;
+  const leakData: Float32Array | null = leakIdx >= 0 ? new Float32Array(actualLeakSamples) : null;
+  // Raw digital mirrors of flow/leak, for consumers (fp-parser.ts) that must
+  // redo a device's own leak-correction math in the raw domain rather than
+  // on the already gain/offset-converted physical values. Only allocated
+  // when a Leak channel is actually present — every ResMed EDF has none, and
+  // an unconditional flowDataRaw copy costs ~130 MB extra across a 90-night
+  // contribution batch (lib/contribute-waveforms.ts) for data nothing reads.
+  const flowDataRaw: Int16Array | null = leakIdx >= 0 ? new Int16Array(actualFlowSamples) : null;
+  const leakDataRaw: Int16Array | null = leakIdx >= 0 ? new Int16Array(actualLeakSamples) : null;
 
   let dataOffset = header.headerBytes;
   let flowWriteIdx = 0;
   let pressWriteIdx = 0;
   let respEventWriteIdx = 0;
+  let leakWriteIdx = 0;
 
   // Precompute scaling factors
   const digitalRange = flowSignal.digitalMax - flowSignal.digitalMin;
@@ -263,6 +390,17 @@ export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
     respEventDigMin = rs.digitalMin;
   }
 
+  let leakScale = 0;
+  let leakOffset_ = 0;
+  let leakDigMin = 0;
+  if (leakIdx >= 0) {
+    const ls = signals[leakIdx]!;
+    const leakDigRange = ls.digitalMax - ls.digitalMin;
+    leakScale = leakDigRange === 0 ? 0 : (ls.physicalMax - ls.physicalMin) / leakDigRange;
+    leakOffset_ = ls.physicalMin;
+    leakDigMin = ls.digitalMin;
+  }
+
   for (let rec = 0; rec < actualNumRecords; rec++) {
     let recordPtr = dataOffset;
 
@@ -272,6 +410,7 @@ export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
       if (sig === flowIdx) {
         for (let s = 0; s < samplesInRecord; s++) {
           const digitalValue = view.getInt16(recordPtr + s * 2, true);
+          if (flowDataRaw) flowDataRaw[flowWriteIdx] = digitalValue;
           flowData[flowWriteIdx++] =
             (digitalValue - flowDigMin) * flowScale + flowOffset_;
         }
@@ -287,6 +426,13 @@ export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
           respEventData[respEventWriteIdx++] =
             (digitalValue - respEventDigMin) * respEventScale + respEventOffset_;
         }
+      } else if (sig === leakIdx && leakData && leakDataRaw) {
+        for (let s = 0; s < samplesInRecord; s++) {
+          const digitalValue = view.getInt16(recordPtr + s * 2, true);
+          leakDataRaw[leakWriteIdx] = digitalValue;
+          leakData[leakWriteIdx++] =
+            (digitalValue - leakDigMin) * leakScale + leakOffset_;
+        }
       }
 
       recordPtr += samplesInRecord * 2;
@@ -300,13 +446,10 @@ export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
   // engines use absolute thresholds calibrated for L/min (e.g. GREY_ZONE_UPPER = 5).
   // Without this ×60 conversion, all flow values fall inside the grey zone and
   // zero inspirations are detected, producing all-zero Glasgow scores.
-  const flowUnit = flowSignal.physicalDimension.toLowerCase().trim();
-  const isPerSecond = flowUnit.includes('/s');
-  const isPerMinute = flowUnit.includes('/min') || flowUnit.includes('/m');
-
-  if (isPerSecond || (!isPerMinute && Math.abs(flowSignal.physicalMax) < 10)) {
+  const flowConversionFactor = flowUnitConversionFactor(flowSignal);
+  if (flowConversionFactor !== 1) {
     for (let i = 0; i < actualFlowSamples; i++) {
-      flowData[i] = flowData[i]! * 60;
+      flowData[i] = flowData[i]! * flowConversionFactor;
     }
   }
 
@@ -319,6 +462,9 @@ export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
     flowData,
     pressureData,
     respEventData,
+    leakData,
+    flowDataRaw,
+    leakDataRaw,
     samplingRate,
     durationSeconds,
     filePath,
@@ -328,6 +474,15 @@ export function parseEDF(buffer: ArrayBuffer, filePath: string): EDFFile {
     result.truncated = true;
     result.recordsParsed = actualNumRecords;
     result.recordsExpected = header.numDataRecords;
+  }
+  if (repaired) {
+    result.repaired = true;
+    result.recordsParsed = actualNumRecords;
+    // header.numDataRecords was <=0 (or stale-low) here, so the raw header
+    // value would make downstream parsed/expected coverage math divide by
+    // zero or read negative (#1018). Use the size-derived count instead,
+    // which is what was actually recovered and equals actualNumRecords.
+    result.recordsExpected = derivedCount;
   }
 
   return result;
@@ -428,10 +583,38 @@ export function parseSTR(buffer: ArrayBuffer): {
     });
   }
 
-  // Read data records
+  // header.numDataRecords is `-1`/0/non-numeric (already coerced to 0 above)
+  // or stale-low for the same reasons as parseEDF (#1018 mechanism 1): derive
+  // the real count from the file size rather than silently returning empty
+  // settings for the whole day.
+  const bytesPerRecord = samplesPerRec.reduce((sum, spr) => sum + spr, 0) * 2;
+  const { count: derivedCount } = deriveRecordCount(
+    header.numDataRecords,
+    buffer.byteLength,
+    header.headerBytes,
+    bytesPerRecord
+  );
+
+  // An over-declared header (more records claimed than the file physically
+  // holds) leaves derivedCount at the raw header value, relying entirely on
+  // the in-loop bounds guard below to stop mid-record — which yields
+  // unequal-length signal arrays (a partial last record/day) when the cut
+  // falls inside a record instead of exactly on a record boundary. Clamp to
+  // the size-derived whole-record count so every signal array comes out
+  // equal length; the bounds guard stays as a backstop only.
+  const sizeDerivedWholeRecords = bytesPerRecord > 0
+    ? Math.max(0, Math.floor((buffer.byteLength - header.headerBytes) / bytesPerRecord))
+    : 0;
+  const actualNumRecords = Math.min(derivedCount, sizeDerivedWholeRecords);
+
+  // Read data records. A corrupted headerBytes/record-layout field (#293) can
+  // still put dataPtr past the buffer even after the record count above is
+  // repaired — stop with whatever was read instead of DataView throwing a
+  // RangeError and losing the whole day's settings.
   let dataPtr = header.headerBytes;
-  for (let rec = 0; rec < header.numDataRecords; rec++) {
-    for (let sig = 0; sig < n; sig++) {
+  let outOfBounds = false;
+  for (let rec = 0; rec < actualNumRecords && !outOfBounds; rec++) {
+    for (let sig = 0; sig < n && !outOfBounds; sig++) {
       const sigData = rawSignals[sig]!;
       const spr = sigData.numSamples;
       const scale =
@@ -440,6 +623,10 @@ export function parseSTR(buffer: ArrayBuffer): {
             (sigData.digitalMax - sigData.digitalMin)
           : 0;
       for (let s = 0; s < spr; s++) {
+        if (dataPtr + 2 > view.byteLength) {
+          outOfBounds = true;
+          break;
+        }
         const dv = view.getInt16(dataPtr, true);
         dataPtr += 2;
         sigData.digitalValues.push(dv);

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { parsePLD, computePLDSummary } from '@/lib/parsers/pld-parser';
 import type { PLDData } from '@/lib/types';
 
@@ -15,15 +15,24 @@ interface TestChannel {
 /**
  * Create a minimal EDF binary buffer with the given channels.
  * Each channel contributes 1 sample per data record (mimics 0.5 Hz with 2s records).
+ *
+ * `headerRecordsOverride` writes a raw string into the numDataRecords header
+ * field instead of the true record count, for #1018 record-count-repair tests
+ * (a header that lies about how many records the buffer holds). `extraTrailingBytes`
+ * appends zero-filled bytes after the last complete record, to test that a
+ * partial trailing record is ignored rather than counted.
  */
-function makePLDBuffer(channels: TestChannel[]): ArrayBuffer {
+function makePLDBuffer(
+  channels: TestChannel[],
+  opts?: { headerRecordsOverride?: string; extraTrailingBytes?: number }
+): ArrayBuffer {
   const numSignals = channels.length;
   const numDataRecords = channels[0]?.data.length ?? 0;
   const samplesPerRecord = 1; // 1 sample per signal per record (PLD is low-res)
   const recordDuration = 2; // 2 seconds per record (0.5 Hz)
   const headerBytes = 256 + numSignals * 256;
   const dataBytes = numDataRecords * numSignals * samplesPerRecord * 2;
-  const totalBytes = headerBytes + dataBytes;
+  const totalBytes = headerBytes + dataBytes + (opts?.extraTrailingBytes ?? 0);
 
   const buffer = new ArrayBuffer(totalBytes);
   const view = new DataView(buffer);
@@ -44,7 +53,7 @@ function makePLDBuffer(channels: TestChannel[]): ArrayBuffer {
   writeField(176, 8, '22.00.00');                     // start time (HH.mm.ss)
   writeField(184, 8, String(headerBytes));            // header bytes
   writeField(192, 44, '');                            // reserved
-  writeField(236, 8, String(numDataRecords));         // num data records
+  writeField(236, 8, opts?.headerRecordsOverride ?? String(numDataRecords)); // num data records
   writeField(244, 8, String(recordDuration));         // record duration
   writeField(252, 4, String(numSignals));             // num signals
 
@@ -222,6 +231,7 @@ describe('PLD Parser', () => {
       expect(result!.respiratoryRate).toBeInstanceOf(Float32Array);
 
       // BiPAP-specific channels should be absent
+      // ResMed IPAP is not a PLD channel: bilevel / ASV nights derive it from Press.2s at read time (lib/pld-channels.ts).
       expect(result!.expiratoryPressure).toBeUndefined();
       expect(result!.inspiratoryPressure).toBeUndefined();
       expect(result!.ieRatio).toBeUndefined();
@@ -262,10 +272,83 @@ describe('PLD Parser', () => {
       const result = parsePLD(buffer, 'test_PLD.edf');
 
       expect(result).not.toBeNull();
+      expect(result!.leakUnitUnknown).toBeUndefined();
       // Should be converted to L/min
       for (let i = 0; i < numRecords; i++) {
         expect(result!.leak![i]).toBeCloseTo(leakInLS * 60, 0);
       }
+    });
+
+    // #1139: a blank or unknown leak unit is never guessed from the channel's range.
+    it.each([
+      ['blank', '', 4],
+      ['blank, wide range', '', 200],
+      ['unknown', 'lpx', 2],
+    ])('keeps the leak as recorded, apart from L/min leak, when the unit is %s (#1139)', (_name, unit, physicalMax) => {
+      const numRecords = 5;
+      const recorded = 0.4;
+      const channels: TestChannel[] = [
+        { label: 'Leak', data: Array.from({ length: numRecords }, () => recorded), physicalMin: 0, physicalMax, unit },
+        { label: 'Snore', data: Array.from({ length: numRecords }, () => 0.2), physicalMin: 0, physicalMax: 5 },
+      ];
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const result = parsePLD(makePLDBuffer(channels), 'test_PLD.edf');
+      warn.mockRestore();
+
+      expect(result).not.toBeNull();
+      expect(result!.leak).toBeUndefined();
+      // As recorded: not x60 (an L/s guess), not /60, just the file's own numbers.
+      expect(result!.leakUnitUnknown).toBeInstanceOf(Float32Array);
+      expect(result!.leakUnitUnknown).toHaveLength(numRecords);
+      for (const v of result!.leakUnitUnknown!) expect(v).toBeCloseTo(recorded, 2);
+      // The other channels are read as before.
+      expect(result!.snore).toBeInstanceOf(Float32Array);
+      for (const v of result!.snore!) expect(v).toBeCloseTo(0.2, 2);
+      // Never summarised: the night summary (and the community contribution built from it) has no leak.
+      const summary = computePLDSummary(result!);
+      expect(summary.hasLeakData).toBe(false);
+      expect(summary.leak).toBeUndefined();
+    });
+
+    it('reads a leak channel labelled L/min as recorded, whatever its range (#1139)', () => {
+      const numRecords = 5;
+      const channels: TestChannel[] = [
+        { label: 'Leak', data: Array.from({ length: numRecords }, () => 3), physicalMin: 0, physicalMax: 4, unit: 'L/min' },
+      ];
+
+      const result = parsePLD(makePLDBuffer(channels), 'test_PLD.edf');
+
+      expect(result!.leakUnitUnknown).toBeUndefined();
+      for (let i = 0; i < numRecords; i++) {
+        expect(result!.leak![i]).toBeCloseTo(3, 1);
+      }
+    });
+
+    // #1138: "ml/s" contains "/s" and used to be scaled like L/s (1000x too high).
+    it('converts leak from ml/s to L/min, not as if it were L/s', () => {
+      const numRecords = 10;
+      const leakInMlS = 500; // 500 ml/s = 30 L/min
+      const channels: TestChannel[] = [
+        { label: 'Leak', data: Array.from({ length: numRecords }, () => leakInMlS), physicalMin: 0, physicalMax: 1200, unit: 'ml/s' },
+      ];
+      const result = parsePLD(makePLDBuffer(channels), 'test_PLD.edf');
+
+      expect(result).not.toBeNull();
+      for (let i = 0; i < numRecords; i++) {
+        expect(result!.leak![i]).toBeCloseTo(30, 0);
+      }
+    });
+
+    it('converts leak from ml/min to L/min', () => {
+      const numRecords = 10;
+      const channels: TestChannel[] = [
+        { label: 'Leak', data: Array.from({ length: numRecords }, () => 12000), physicalMin: 0, physicalMax: 60000, unit: 'mL/min' },
+      ];
+      const result = parsePLD(makePLDBuffer(channels), 'test_PLD.edf');
+
+      expect(result).not.toBeNull();
+      expect(result!.leak![0]).toBeCloseTo(12, 0);
     });
 
     it('converts tidal volume from L to mL', () => {
@@ -443,6 +526,74 @@ describe('PLD Parser', () => {
       expect(result!.startTime.getDate()).toBe(1);
       expect(result!.startTime.getHours()).toBe(22);
     });
+
+    describe('#1018 record-count repair', () => {
+      it('recovers all records when the header says -1 (unknown)', () => {
+        const numRecords = 20;
+        const channels = makeCPAPOnlyChannels(numRecords);
+        const buffer = makePLDBuffer(channels, { headerRecordsOverride: '-1' });
+
+        const result = parsePLD(buffer, 'test_PLD.edf');
+        expect(result).not.toBeNull();
+        expect(result!.leak!.length).toBe(numRecords);
+      });
+
+      it('recovers all records when the header says 0', () => {
+        const numRecords = 20;
+        const channels = makeCPAPOnlyChannels(numRecords);
+        const buffer = makePLDBuffer(channels, { headerRecordsOverride: '0' });
+
+        const result = parsePLD(buffer, 'test_PLD.edf');
+        expect(result).not.toBeNull();
+        expect(result!.leak!.length).toBe(numRecords);
+      });
+
+      it('treats a non-numeric header value as unknown and derives from file size', () => {
+        const numRecords = 20;
+        const channels = makeCPAPOnlyChannels(numRecords);
+        const buffer = makePLDBuffer(channels, { headerRecordsOverride: 'abcdefgh' });
+
+        const result = parsePLD(buffer, 'test_PLD.edf');
+        expect(result).not.toBeNull();
+        expect(result!.leak!.length).toBe(numRecords);
+      });
+
+      it('recovers extra whole records when the header undercounts by a whole-record surplus', () => {
+        const numRecords = 20;
+        const channels = makeCPAPOnlyChannels(numRecords);
+        const buffer = makePLDBuffer(channels, { headerRecordsOverride: '5' });
+
+        const result = parsePLD(buffer, 'test_PLD.edf');
+        expect(result).not.toBeNull();
+        expect(result!.leak!.length).toBe(numRecords);
+      });
+
+      it('ignores a partial trailing record beyond the last whole record', () => {
+        const numRecords = 20;
+        const channels = makeCPAPOnlyChannels(numRecords);
+        const bytesPerRecord = channels.length * 2;
+        const buffer = makePLDBuffer(channels, {
+          headerRecordsOverride: '-1',
+          extraTrailingBytes: Math.floor(bytesPerRecord / 2),
+        });
+
+        const result = parsePLD(buffer, 'test_PLD.edf');
+        expect(result).not.toBeNull();
+        expect(result!.leak!.length).toBe(numRecords);
+      });
+
+      it('leaves an over-declared header on the existing truncation path (unchanged)', () => {
+        const numRecords = 20;
+        const channels = makeCPAPOnlyChannels(numRecords);
+        const buffer = makePLDBuffer(channels, { headerRecordsOverride: String(numRecords + 50) });
+
+        const result = parsePLD(buffer, 'test_PLD.edf');
+        // Buffer only physically holds `numRecords`, header claims far more:
+        // still parses the records that are actually present.
+        expect(result).not.toBeNull();
+        expect(result!.leak!.length).toBe(numRecords);
+      });
+    });
   });
 
   describe('computePLDSummary', () => {
@@ -503,6 +654,7 @@ describe('PLD Parser', () => {
       expect(summary.hasPressureData).toBe(true); // therapyPressure is present
 
       // BiPAP channels should be absent
+      // ResMed IPAP is not a PLD channel: bilevel / ASV nights derive it from Press.2s at read time (lib/pld-channels.ts).
       expect(summary.expiratoryPressure).toBeUndefined();
       expect(summary.inspiratoryPressure).toBeUndefined();
       expect(summary.ieRatio).toBeUndefined();

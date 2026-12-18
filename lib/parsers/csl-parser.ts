@@ -4,6 +4,8 @@
 // Extracts CSR Start/End episode pairs and computes summary stats.
 // ============================================================
 
+import { deriveRecordCount } from './record-count';
+
 export interface CSREpisode {
   /** Onset in seconds from recording start */
   startSec: number;
@@ -44,15 +46,14 @@ function parseCSLUnsafe(buffer: ArrayBuffer): CSLData | null {
 
   // --- Fixed header (256 bytes) ---
   const headerBytes = parseInt(readField(buffer, decoder, 184, 8)) || 0;
-  const numDataRecords = parseInt(readField(buffer, decoder, 236, 8)) || 0;
+  // Math.max(0, ...) so a `-1` ("unknown", allowed mid-recording by the EDF
+  // spec) doesn't survive as -1 and skip the ===0 guard below (#1018).
+  const numDataRecords = Math.max(0, parseInt(readField(buffer, decoder, 236, 8)) || 0);
   const recordDuration = parseFloat(readField(buffer, decoder, 244, 8)) || 1;
   const numSignals = parseInt(readField(buffer, decoder, 252, 4)) || 0;
 
-  if (numSignals === 0 || numDataRecords === 0 || headerBytes === 0) return null;
+  if (numSignals === 0 || headerBytes === 0) return null;
   if (buffer.byteLength < headerBytes) return null;
-
-  // Total recording duration in seconds
-  const totalRecordingSeconds = numDataRecords * recordDuration;
 
   // --- Find "EDF Annotations" signal ---
   let annotIdx = -1;
@@ -87,6 +88,21 @@ function parseCSLUnsafe(buffer: ArrayBuffer): CSLData | null {
 
   const recordSize = samplesPerSignal.reduce((sum, n) => sum + n * 2, 0);
 
+  // numDataRecords is `-1`/0 or stale-low for the same reasons as parseEDF
+  // (#1018 mechanism 1): derive the real count from the file size so a night
+  // still finalising when the card was pulled doesn't lose its CSR episodes.
+  // The annotEnd bounds check below still guards a genuinely over-declared header.
+  const { count: actualNumRecords } = deriveRecordCount(
+    numDataRecords,
+    buffer.byteLength,
+    headerBytes,
+    recordSize
+  );
+
+  // Total recording duration in seconds, using the repaired count so
+  // csrPercentage isn't diluted by a header that undercounted the night.
+  const totalRecordingSeconds = actualNumRecords * recordDuration;
+
   // --- Parse each data record's annotation bytes ---
   interface RawAnnotation {
     onsetSec: number;
@@ -96,7 +112,7 @@ function parseCSLUnsafe(buffer: ArrayBuffer): CSLData | null {
   const annotations: RawAnnotation[] = [];
   const utf8Decoder = new TextDecoder('utf-8');
 
-  for (let rec = 0; rec < numDataRecords; rec++) {
+  for (let rec = 0; rec < actualNumRecords; rec++) {
     const recordStart = headerBytes + rec * recordSize;
     const annotStart = recordStart + annotOffsetInRecord;
     const annotEnd = annotStart + annotBytesPerRecord;

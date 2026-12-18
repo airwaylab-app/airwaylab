@@ -64,33 +64,46 @@ const GOLDEN = {
     periodicityIndex: 37.397479236215744,
   },
   // NED exposes large per-breath arrays; we pin the clinical scalar outputs.
+  // Baseline recaptured 2026-07-17 for the #399 segmentation gate (clinically
+  // signed on the issue): 438 sub-physiologic phantom candidates on this night
+  // (6.3% of raw segments) were carrying most of the apparent flow-limitation
+  // burden. Pre-#399 values for the drift record: breathCount 6907,
+  // nedMean 9.79, nedP95 40, combinedFLPct 6.6, reraCount 21, EAI 2.8,
+  // briefObstructionIndex 33.79, amplitudeCvOverall 31, unstableEpochPct 49.45.
+  // Panel amendment (2026-07-18): amplitude detectors additionally see
+  // sub-gate candidates with Ti >= 1s (deep-hypopnea visibility), which on
+  // this night moves only the amplitude outputs slightly: BOI 28->30
+  // (3.73->3.99), amplitudeCv 18.35->18.63, unstableEpochPct 9.89->12.09.
+  // The night's pre-#399 'hypopneaCount 2' stays 0: those were short
+  // phantom dips, not breath-slot events (deep-hypopnea survival is proven
+  // synthetically in breath-segmentation-gate.test.ts).
   nedScalars: {
-    breathCount: 6907,
-    nedMean: 9.79,
-    nedMedian: 5.38,
-    nedP95: 40,
-    nedClearFLPct: 6.6,
-    nedBorderlinePct: 19.76,
-    fiMean: 0.56,
+    breathCount: 6469,
+    nedMean: 3.49,
+    nedMedian: 2.2,
+    nedP95: 9.77,
+    nedClearFLPct: 0.93,
+    nedBorderlinePct: 3.9,
+    fiMean: 0.61,
     fiFL85Pct: 0,
-    tpeakMean: 0.55,
-    mShapePct: 0.72,
-    reraIndex: 2.79,
-    reraCount: 21,
-    h1NedMean: 9.43,
-    h2NedMean: 10.14,
-    combinedFLPct: 6.6,
-    estimatedArousalIndex: 2.8,
-    hypopneaCount: 2,
-    hypopneaIndex: 0.27,
+    tpeakMean: 0.52,
+    mShapePct: 0.2,
+    reraIndex: 0.4,
+    reraCount: 3,
+    h1NedMean: 2.98,
+    h2NedMean: 3.99,
+    combinedFLPct: 0.93,
+    estimatedArousalIndex: 0.93,
+    hypopneaCount: 0,
+    hypopneaIndex: 0,
     hypopneaSource: 'algorithm',
-    hypopneaMeanDropPct: 91.13,
-    hypopneaMeanDurationS: 12.48,
-    briefObstructionCount: 254,
-    briefObstructionIndex: 33.79,
-    amplitudeCvOverall: 31,
-    amplitudeCvMedianEpoch: 24.81,
-    unstableEpochPct: 49.45,
+    hypopneaMeanDropPct: 0,
+    hypopneaMeanDurationS: 0,
+    briefObstructionCount: 30,
+    briefObstructionIndex: 3.99,
+    amplitudeCvOverall: 18.63,
+    amplitudeCvMedianEpoch: 10.19,
+    unstableEpochPct: 12.09,
   },
 } as const;
 
@@ -105,7 +118,13 @@ describe('Golden-output regression — guards do not change valid results', () =
     expect(glasgow).toEqual(GOLDEN.glasgow);
 
     const wat = computeWAT(edf.flowData, edf.samplingRate);
-    expect(wat).toEqual(GOLDEN.wat);
+    // periodicityIndex runs through an FFT, whose floating-point result differs in
+    // the last ~1-2 ULP across CPU architectures (Apple Silicon ARM64 vs CI x86-64).
+    // Compare to 6 decimals: tolerant of that sub-1e-6 noise, but still catches any
+    // real clinical drift, which is orders of magnitude larger.
+    expect(wat.flScore).toBeCloseTo(GOLDEN.wat.flScore, 6);
+    expect(wat.regularityScore).toBeCloseTo(GOLDEN.wat.regularityScore, 6);
+    expect(wat.periodicityIndex).toBeCloseTo(GOLDEN.wat.periodicityIndex, 6);
 
     const ned = computeNED(edf.flowData, edf.samplingRate) as unknown as Record<
       string,

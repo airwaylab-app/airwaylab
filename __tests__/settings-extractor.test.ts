@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseIdentification, getSettingsForDate, sensitivityLabel, extractSettings } from '@/lib/parsers/settings-extractor';
+import { parseIdentification, getSettingsForDate, sensitivityLabel, sensitivityLabelForSignal, extractSettings, resolveResMedMode, isResMedElevenSeries, extractSettingsWithRaw, retranslateSettings } from '@/lib/parsers/settings-extractor';
 import type { MachineSettings } from '@/lib/types';
 
 describe('parseIdentification', () => {
@@ -65,6 +65,39 @@ describe('parseIdentification', () => {
     expect(parseIdentification(text)).toBe('AirCurve 11');
   });
 
+  // Real Identification.tgt is #-header format (#306): the full product name
+  // lives on the #PNA line with ™ separators. Losing the variant suffix to the
+  // generic family fallback silently disabled the mode-8 VAuto remap.
+  it('parses the real #PNA header format with trademark separators (VAuto)', () => {
+    const text = '#SRN 22212345678\n#PNA AirCurve™10™VAuto\n#PCD 37522';
+    expect(parseIdentification(text)).toBe('AirCurve 10 VAuto');
+  });
+
+  it('parses #PNA for AirSense with the variant preserved', () => {
+    const text = '#SRN 11122233344\n#PNA AirSense™10™AutoSet™\n#PCD 37028';
+    expect(parseIdentification(text)).toBe('AirSense 10 AutoSet');
+  });
+
+  it('parses #PNA for an ASV device with the variant preserved', () => {
+    const text = '#SRN 999\n#PNA AirCurve™10™ASVAuto\n#PCD 37000';
+    expect(parseIdentification(text)).toBe('AirCurve 10 ASVAuto');
+  });
+
+  it('parses the on-card underscore variant seen in production diagnostics', () => {
+    // Live device_diagnostics data (2026-08-01): 1004 rows carry #PNA and the
+    // separator is an underscore, e.g. AirCurve_10_VAuto (863 of them).
+    const text = '#SRN 123\n#PNA AirCurve_10_VAuto\n#PCD 37522';
+    expect(parseIdentification(text)).toBe('AirCurve 10 VAuto');
+  });
+
+  it('#PNA wins over the generic family substring fallback', () => {
+    // Without #PNA parsing this returned bare 'AirCurve' and the VAuto gate
+    // in extractSettings could never fire.
+    const text = '#PNA AirCurve™11™VAuto';
+    expect(parseIdentification(text)).not.toBe('AirCurve');
+    expect(parseIdentification(text)).toBe('AirCurve 11 VAuto');
+  });
+
   it('detects AirCurve from unstructured text', () => {
     const text = 'This device is an AirCurve model.';
     expect(parseIdentification(text)).toBe('AirCurve');
@@ -118,9 +151,27 @@ describe('getSettingsForDate', () => {
     expect(result?.deviceModel).toBe('Jan12');
   });
 
-  it('falls back to first date for dates before all entries', () => {
+  it('returns null for dates before all entries, never a later row (#366)', () => {
     const result = getSettingsForDate(dailySettings, '2026-01-05');
-    expect(result?.deviceModel).toBe('Jan10');
+    expect(result).toBeNull();
+  });
+
+  it('does not borrow a later device after a switch (#366)', () => {
+    const switched: Record<string, MachineSettings> = {
+      '2026-03-01': { ...makeSettings('NewBiPAP'), papMode: 'VAuto' },
+    };
+    expect(getSettingsForDate(switched, '2026-02-27')).toBeNull();
+    expect(getSettingsForDate(switched, '2026-03-02')?.papMode).toBe('VAuto');
+  });
+
+  it('stamps settingsSourceDate with the exact row used', () => {
+    expect(getSettingsForDate(dailySettings, '2026-01-12')?.settingsSourceDate).toBe('2026-01-12');
+  });
+
+  it('stamps settingsSourceDate with the earlier row on fallback, without changing the row chosen', () => {
+    const result = getSettingsForDate(dailySettings, '2026-01-14');
+    expect(result?.deviceModel).toBe('Jan12');
+    expect(result?.settingsSourceDate).toBe('2026-01-12');
   });
 
   it('uses latest settings for dates after all entries', () => {
@@ -194,7 +245,7 @@ describe('parseIdentification — AirCurve 11 nested JSON', () => {
   });
 });
 
-describe('sensitivityLabel — shared 0-4 scale (AirCurve 10 and 11)', () => {
+describe('sensitivityLabel: shared zero-based 0-4 table', () => {
   it('maps the 0-4 scale', () => {
     expect(sensitivityLabel(0)).toBe('very low');
     expect(sensitivityLabel(1)).toBe('low');
@@ -203,14 +254,49 @@ describe('sensitivityLabel — shared 0-4 scale (AirCurve 10 and 11)', () => {
     expect(sensitivityLabel(4)).toBe('very high');
   });
 
-  it('AirCurve 11 uses the same 0-4 scale: raw 3 = "high" (#975)', () => {
-    // Regression: a real AirCurve 11 VAuto set to High stores raw 3. The old
-    // AC11-specific 1-5 remap mislabelled it "medium".
-    expect(sensitivityLabel(3)).toBe('high');
-  });
-
   it('returns N/A for undefined', () => {
     expect(sensitivityLabel(undefined)).toBe('N/A');
+  });
+});
+
+describe('sensitivityLabelForSignal: 11-series one-based values (#1733)', () => {
+  it('shifts 1-5 onto the shared table whatever the header declares', () => {
+    expect(sensitivityLabelForSignal(1, { physicalMin: 0, physicalMax: 16 }, true)).toBe('very low');
+    expect(sensitivityLabelForSignal(3, { physicalMin: 0, physicalMax: 16 }, true)).toBe('medium');
+    expect(sensitivityLabelForSignal(5, { physicalMin: 0, physicalMax: 16 }, true)).toBe('very high');
+    expect(sensitivityLabelForSignal(3, { physicalMin: 0, physicalMax: 4 }, true)).toBe('medium');
+    expect(sensitivityLabelForSignal(3, undefined, true)).toBe('medium');
+  });
+
+  it('keeps N/A and shows the raw number outside 1-5', () => {
+    expect(sensitivityLabelForSignal(undefined, undefined, true)).toBe('N/A');
+    expect(sensitivityLabelForSignal(0, undefined, true)).toBe('0');
+    expect(sensitivityLabelForSignal(6, undefined, true)).toBe('6');
+  });
+});
+
+describe('sensitivityLabelForSignal — header-declared enum origin (#513)', () => {
+  it('0-4 declared range: raw 3 = high', () => {
+    expect(sensitivityLabelForSignal(3, { physicalMin: 0, physicalMax: 4 })).toBe('high');
+    expect(sensitivityLabelForSignal(2, { physicalMin: 0, physicalMax: 4 })).toBe('medium');
+  });
+
+  it('1-5 declared range shifts the origin: raw 3 = medium (#513 reporter)', () => {
+    // AirCurve 11 set Trigger=Medium; OSCAR reads Medium; we showed High.
+    expect(sensitivityLabelForSignal(3, { physicalMin: 1, physicalMax: 5 })).toBe('medium');
+    expect(sensitivityLabelForSignal(1, { physicalMin: 1, physicalMax: 5 })).toBe('very low');
+    expect(sensitivityLabelForSignal(5, { physicalMin: 1, physicalMax: 5 })).toBe('very high');
+  });
+
+  it('non-five-step or junk declared ranges fall back to the absolute map', () => {
+    expect(sensitivityLabelForSignal(3, { physicalMin: 0, physicalMax: 0 })).toBe('high');
+    expect(sensitivityLabelForSignal(3, { physicalMin: -32768, physicalMax: 32767 })).toBe('high');
+    expect(sensitivityLabelForSignal(3, { physicalMin: 0, physicalMax: 7 })).toBe('high');
+  });
+
+  it('missing signal metadata falls back to the absolute map', () => {
+    expect(sensitivityLabelForSignal(3, undefined)).toBe('high');
+    expect(sensitivityLabelForSignal(undefined, { physicalMin: 0, physicalMax: 4 })).toBe('N/A');
   });
 
   it('returns the raw number for unmapped values', () => {
@@ -450,6 +536,36 @@ describe('extractSettings — AirCurve 10 VAuto', () => {
     expect(result[dates[0]!]!.papMode).toBe('VAuto');
   });
 
+  it('end-to-end #513: AirCurve 11 declaring a 1-5 trigger range renders raw 3 as medium', () => {
+    const buf = buildSTRBuffer([
+      { label: 'Date',         values: [0],  physMin: 0, physMax: 36500 },
+      { label: 'TgtIPAP.50',   values: [15], physMin: 4, physMax: 25 },
+      { label: 'TgtEPAP.50',   values: [8],  physMin: 4, physMax: 25 },
+      { label: 'Mode',         values: [8],  physMin: 0, physMax: 10 },
+      { label: 'S.VA.Trigger', values: [3],  physMin: 1, physMax: 5 },
+      { label: 'S.VA.Cycle',   values: [3],  physMin: 1, physMax: 5 },
+    ]);
+    const result = extractSettings(buf, 'AirCurve 11 VAuto');
+    const dates = Object.keys(result);
+    expect(result[dates[0]!]!.trigger).toBe('medium');
+    expect(result[dates[0]!]!.cycle).toBe('medium');
+  });
+
+  it('end-to-end #1733: an AirCurve 11 declaring 0-4 still reads one-based, raw 3 = medium', () => {
+    const buf = buildSTRBuffer([
+      { label: 'Date',         values: [0],  physMin: 0, physMax: 36500 },
+      { label: 'TgtIPAP.50',   values: [15], physMin: 4, physMax: 25 },
+      { label: 'TgtEPAP.50',   values: [8],  physMin: 4, physMax: 25 },
+      { label: 'Mode',         values: [8],  physMin: 0, physMax: 10 },
+      { label: 'S.VA.Trigger', values: [3],  physMin: 0, physMax: 4 },
+      { label: 'S.VA.Cycle',   values: [3],  physMin: 0, physMax: 4 },
+    ]);
+    const result = extractSettings(buf, 'AirCurve 11 VAuto');
+    const dates = Object.keys(result);
+    expect(result[dates[0]!]!.trigger).toBe('medium');
+    expect(result[dates[0]!]!.cycle).toBe('medium');
+  });
+
   it('does NOT remap mode 8 for AirCurve 10 ST-A (iVAPS device)', () => {
     const buf = buildSTRBuffer([
       { label: 'Date',       values: [0],  physMin: 0,  physMax: 36500 },
@@ -484,13 +600,54 @@ describe('extractSettings — AirCurve 10 VAuto', () => {
 // extractSettings — AirSense 11 CPAP signal extraction
 // ============================================================
 
+describe('extractSettings — AirSense card with an Unknown model (#2324)', () => {
+  const airSense = (mode: number, extra: Array<{ label: string; values: number[]; physMin: number; physMax: number }> = []) => buildSTRBuffer([
+    { label: 'Date',            values: [0],    physMin: 0, physMax: 36500 },
+    { label: 'S.C.Press',       values: [12],   physMin: 4, physMax: 20 },
+    { label: 'S.EPR.Level',     values: [0],    physMin: 0, physMax: 3 },
+    { label: 'S.EPR.EPREnable', values: [1],    physMin: 0, physMax: 2 },
+    { label: 'Mode',            values: [mode], physMin: 0, physMax: 10 },
+    ...extra,
+  ]);
+
+  it('reads an 11-series fixed CPAP (3) as CPAP, not BiPAP, when Identification gave no model', () => {
+    const day = Object.values(extractSettings(airSense(3), 'Unknown'))[0]!;
+    expect(day.papMode).toBe('CPAP');
+  });
+
+  it('reads 11-series AutoSet for Her (2) with its own set range', () => {
+    const day = Object.values(extractSettings(airSense(2, [
+      { label: 'S.AFH.MinPress', values: [7],  physMin: 4, physMax: 20 },
+      { label: 'S.AFH.MaxPress', values: [18], physMin: 4, physMax: 20 },
+    ]), 'Unknown'))[0]!;
+    expect(day.papMode).toBe('AutoSet');
+    expect(day.epap).toBeCloseTo(7, 1);
+    expect(day.ipap).toBeCloseTo(18, 1);
+  });
+
+  it('keeps CPAP (0) and APAP (1), which both enums agree on', () => {
+    expect(Object.values(extractSettings(airSense(0), 'Unknown'))[0]!.papMode).toBe('CPAP');
+    expect(Object.values(extractSettings(airSense(1), 'Unknown'))[0]!.papMode).toBe('APAP');
+  });
+
+  it('leaves a bilevel card with an Unknown model on the 10-series table', () => {
+    const buf = buildSTRBuffer([
+      { label: 'Date',       values: [0],  physMin: 0, physMax: 36500 },
+      { label: 'TgtIPAP.50', values: [15], physMin: 4, physMax: 25 },
+      { label: 'TgtEPAP.50', values: [8],  physMin: 4, physMax: 25 },
+      { label: 'Mode',       values: [3],  physMin: 0, physMax: 10 },
+    ]);
+    expect(Object.values(extractSettings(buf, 'Unknown'))[0]!.papMode).toBe('BiPAP');
+  });
+});
+
 describe('extractSettings — AirSense 11 CPAP', () => {
   it('extracts CPAP pressure via S.C.Press signal path (AirSense 10/11)', () => {
     const buf = buildSTRBuffer([
       { label: 'Date',            values: [0],   physMin: 0,   physMax: 36500 },
       { label: 'S.C.Press',       values: [9.0], physMin: 4,   physMax: 20 },
       { label: 'S.EPR.Level',     values: [2],   physMin: 0,   physMax: 3 },
-      { label: 'S.EPR.EPREnable', values: [1],   physMin: 0,   physMax: 1 },
+      { label: 'S.EPR.EPREnable', values: [2],   physMin: 0,   physMax: 2 }, // one-based on the 11-series: 2 is On
       { label: 'Mode',            values: [0],   physMin: 0,   physMax: 10 },
     ]);
     const result = extractSettings(buf, 'AirSense 11 AutoSet');
@@ -544,8 +701,9 @@ describe('extractSettings — AirSense 11 CPAP', () => {
     ]);
     const result = extractSettings(buf, 'AirSense 11 AutoSet');
     const day = result[Object.keys(result)[0]!]!;
-    // Mode 8 = iVAPS unless device is AirCurve 11 — AS11 should not remap to VAuto
-    expect(day.papMode).toBe('iVAPS');
+    // VAuto remapping only applies to VAuto devices; 11-series 8 is ASVAuto
+    expect(day.papMode).not.toBe('VAuto');
+    expect(day.papMode).toBe('ASVAuto');
   });
 });
 
@@ -554,12 +712,12 @@ describe('extractSettings — AirSense 11 CPAP', () => {
 // ============================================================
 
 describe('extractSettings — AirCurve 11 VAuto', () => {
-  it('uses S.VA.Trigger for trigger signal, shared 0-4 sensitivity scale', () => {
+  it('uses S.VA.Trigger for trigger signal, 11-series one-based scale', () => {
     const buf = buildSTRBuffer([
       { label: 'Date',         values: [0],  physMin: 0,  physMax: 36500 },
       { label: 'TgtIPAP.50',   values: [14], physMin: 4,  physMax: 25 },
       { label: 'TgtEPAP.50',   values: [8],  physMin: 4,  physMax: 25 },
-      { label: 'Mode',         values: [5],  physMin: 0,  physMax: 10 },
+      { label: 'Mode',         values: [8],  physMin: 0,  physMax: 10 },
       { label: 'S.VA.Trigger', values: [3],  physMin: 0,  physMax: 5 },
       { label: 'S.VA.Cycle',   values: [2],  physMin: 0,  physMax: 5 },
       { label: 'S.EasyBreathe',values: [0],  physMin: 0,  physMax: 1 },
@@ -567,11 +725,11 @@ describe('extractSettings — AirCurve 11 VAuto', () => {
     ]);
     const result = extractSettings(buf, 'AirCurve11VAuto');
     const day = result[Object.keys(result)[0]!]!;
-    expect(day.papMode).toBe('BiPAP Auto');
-    // 0-4 scale (AirCurve 10 and 11 alike): raw 3 = high (#975)
-    expect(day.trigger).toBe('high');
-    // raw 2 = medium
-    expect(day.cycle).toBe('medium');
+    expect(day.papMode).toBe('VAuto');
+    // 11-series one-based scale (#1733): raw 3 = medium
+    expect(day.trigger).toBe('medium');
+    // raw 2 = low
+    expect(day.cycle).toBe('low');
   });
 
   it('remaps mode 8 to VAuto for AirCurve 11', () => {
@@ -603,10 +761,78 @@ describe('extractSettings — AirCurve 11 VAuto', () => {
     ]);
     const result = extractSettings(buf, 'AirCurve11VAuto');
     const day = result[Object.keys(result)[0]!]!;
-    // 0-4 scale: raw 4 = very high
-    expect(day.trigger).toBe('very high');
-    // raw 1 = low
+    // 11-series one-based scale (#1733): raw 4 = high
+    expect(day.trigger).toBe('high');
+    // raw 1 = very low
+    expect(day.cycle).toBe('very low');
+  });
+});
+
+// ============================================================
+// extractSettings — AirCurve 11 per-mode signal selection (#306)
+// AirCurve 11 cards carry both S.VA.* (VAuto) and S.S.* (S mode) Trigger,
+// Cycle and Ti. The night's running mode decides which set is read.
+// ============================================================
+
+describe('extractSettings — AirCurve 11 per-mode Trigger/Cycle/Ti (#306)', () => {
+  // Day 0 runs VAuto (mode 8), day 1 runs a non-VAuto mode (4). Trigger and
+  // Cycle are one-based on the 11-series (#1733) and declare 0-16 as real
+  // cards do (#952).
+  const dualCard = () =>
+    buildSTRBuffer([
+      { label: 'Date',         values: [0, 1],      physMin: 0, physMax: 36500 },
+      { label: 'TgtIPAP.50',   values: [14, 14],    physMin: 4, physMax: 25 },
+      { label: 'TgtEPAP.50',   values: [8, 8],      physMin: 4, physMax: 25 },
+      { label: 'Mode',         values: [8, 4],      physMin: 0, physMax: 10 },
+      { label: 'S.S.Trigger',  values: [2, 2],      physMin: 0, physMax: 16 },
+      { label: 'S.S.Cycle',    values: [5, 5],      physMin: 0, physMax: 16 },
+      { label: 'S.S.TiMax',    values: [2.5, 2.5],  physMin: 0, physMax: 4 },
+      { label: 'S.S.TiMin',    values: [0.5, 0.5],  physMin: 0, physMax: 4 },
+      { label: 'S.VA.Trigger', values: [3, 3],      physMin: 0, physMax: 16 },
+      { label: 'S.VA.Cycle',   values: [4, 4],      physMin: 0, physMax: 16 },
+      { label: 'S.VA.TiMax',   values: [1.8, 1.8],  physMin: 0, physMax: 4 },
+      { label: 'S.VA.TiMin',   values: [0.3, 0.3],  physMin: 0, physMax: 4 },
+    ]);
+
+  const days = () => {
+    const result = extractSettings(dualCard(), 'AirCurve11VAuto');
+    return Object.keys(result).sort().map((d) => result[d]!);
+  };
+
+  it('a VAuto night reads the S.VA.* trigger, cycle and Ti values', () => {
+    const vauto = days()[0]!;
+    expect(vauto.papMode).toBe('VAuto');
+    expect(vauto.trigger).toBe('medium');
+    expect(vauto.cycle).toBe('high');
+    expect(vauto.tiMax).toBeCloseTo(1.8, 1);
+    expect(vauto.tiMin).toBeCloseTo(0.3, 1);
+  });
+
+  it('a non-VAuto night on the same card reads the S.S.* values', () => {
+    const sMode = days()[1]!;
+    expect(sMode.trigger).toBe('low');
+    expect(sMode.cycle).toBe('very high');
+    expect(sMode.tiMax).toBeCloseTo(2.5, 1);
+    expect(sMode.tiMin).toBeCloseTo(0.5, 1);
+  });
+
+  it('AirCurve 10 cards with only unprefixed signals are unchanged', () => {
+    const buf = buildSTRBuffer([
+      { label: 'Date',       values: [0],   physMin: 0, physMax: 36500 },
+      { label: 'TgtIPAP.50', values: [14],  physMin: 4, physMax: 25 },
+      { label: 'TgtEPAP.50', values: [8],   physMin: 4, physMax: 25 },
+      { label: 'Mode',       values: [8],   physMin: 0, physMax: 10 },
+      { label: 'S.Trigger',  values: [2],   physMin: 0, physMax: 4 },
+      { label: 'S.Cycle',    values: [1],   physMin: 0, physMax: 4 },
+      { label: 'S.TiMax',    values: [2.0], physMin: 0, physMax: 4 },
+      { label: 'S.TiMin',    values: [0.4], physMin: 0, physMax: 4 },
+    ]);
+    const result = extractSettings(buf, 'AirCurve 10 VAuto');
+    const day = result[Object.keys(result)[0]!]!;
+    expect(day.trigger).toBe('medium');
     expect(day.cycle).toBe('low');
+    expect(day.tiMax).toBeCloseTo(2.0, 1);
+    expect(day.tiMin).toBeCloseTo(0.4, 1);
   });
 });
 
@@ -661,5 +887,484 @@ describe('extractSettings — AirSense auto-mode untrusted range (#1036)', () =>
     const d = day[Object.keys(day)[0]!]!;
     expect(d.settingsSource).toBe('extracted');
     expect(d.unavailableReason).toBeUndefined();
+  });
+});
+
+// ============================================================
+// resolveResMedMode — STR Mode enum (OSCAR format reference, #306 #655)
+// ============================================================
+
+describe('resolveResMedMode — 10-series and 11-series enums', () => {
+  it('10-series: 6 VAuto, 7 ASV, 8 ASVAuto, 9 iVAPS (no one-step shift)', () => {
+    expect(resolveResMedMode(6, 'AirCurve 10 CS PaceWave')).toBe('VAuto');
+    expect(resolveResMedMode(7, 'AirCurve 10 ASV')).toBe('ASV');
+    expect(resolveResMedMode(8, 'AirCurve 10 ASV')).toBe('ASVAuto');
+    expect(resolveResMedMode(9, 'AirCurve 10 ST')).toBe('iVAPS');
+  });
+
+  it('10-series: 0 CPAP, 1 APAP, 2-5 fixed bilevel, 11 AutoSet for Her', () => {
+    expect(resolveResMedMode(0, 'AirSense 10 AutoSet')).toBe('CPAP');
+    expect(resolveResMedMode(1, 'AirSense 10 AutoSet')).toBe('APAP');
+    for (const m of [2, 3, 4, 5]) expect(resolveResMedMode(m, 'AirCurve 10 ST')).toBe('BiPAP');
+    expect(resolveResMedMode(11, 'AirSense 10 AutoSet for Her')).toBe('AutoSet');
+  });
+
+  it('11-series: 3 is fixed CPAP, not APAP (#655)', () => {
+    expect(resolveResMedMode(3, 'AirSense 11 AutoSet')).toBe('CPAP');
+    expect(resolveResMedMode(1, 'AirSense 11 AutoSet')).toBe('APAP');
+    expect(resolveResMedMode(2, 'AirSense11AutoSet')).toBe('AutoSet');
+  });
+
+  it('VAuto devices read 6 and 8 as VAuto, ST-A reads 8 and 9 as iVAPS', () => {
+    expect(resolveResMedMode(6, 'AirCurve 10 VAuto')).toBe('VAuto');
+    expect(resolveResMedMode(8, 'AirCurve 10 VAuto')).toBe('VAuto');
+    expect(resolveResMedMode(8, 'AirCurve11VAuto')).toBe('VAuto');
+    expect(resolveResMedMode(8, 'AirCurve 10 ST-A')).toBe('iVAPS');
+    expect(resolveResMedMode(9, 'AirCurve 10 ST-A')).toBe('iVAPS');
+  });
+
+  it('11-series 4 is fixed bilevel S (#1863), an undocumented value stays visible', () => {
+    expect(resolveResMedMode(4, 'AirCurve11VAuto')).toBe('BiPAP');
+    expect(resolveResMedMode(4, 'AirCurve 11 VAuto')).toBe('BiPAP');
+    expect(resolveResMedMode(12, 'AirCurve11VAuto')).toBe('Mode 12');
+  });
+});
+
+// ============================================================
+// extractSettings — AirSense AutoSet range from S.AS/S.AFH (#123)
+// ============================================================
+
+describe('extractSettings — AirSense AutoSet range (#123)', () => {
+  const autoCard = (mode: number, extra: { label: string; values: number[]; physMin?: number; physMax?: number }[]) =>
+    buildSTRBuffer([
+      { label: 'Date',            values: [0],    physMin: 0, physMax: 36500 },
+      { label: 'S.C.Press',       values: [10],   physMin: 4, physMax: 20 },
+      { label: 'S.EPR.Level',     values: [2],    physMin: 0, physMax: 3 },
+      { label: 'S.EPR.EPREnable', values: [2],    physMin: 0, physMax: 2 }, // one-based on the 11-series: 2 is On
+      { label: 'Mode',            values: [mode], physMin: 0, physMax: 20 },
+      ...extra,
+    ]);
+  const only = (r: Record<string, MachineSettings>) => r[Object.keys(r)[0]!]!;
+
+  it('APAP night with S.AS.MinPress/MaxPress shows the prescribed range', () => {
+    const day = only(extractSettings(autoCard(1, [
+      { label: 'S.AS.MinPress', values: [5],  physMin: 4, physMax: 20 },
+      { label: 'S.AS.MaxPress', values: [15], physMin: 4, physMax: 20 },
+    ]), 'AirSense 11 AutoSet'));
+    expect(day.settingsSource).toBe('extracted');
+    expect(day.unavailableReason).toBeUndefined();
+    expect(day.epap).toBeCloseTo(5, 1);
+    expect(day.ipap).toBeCloseTo(15, 1);
+    expect(day.pressureSupport).toBeCloseTo(2, 1); // the EPR level, as before
+  });
+
+  it('AutoSet for Her reads S.AFH.* and ignores S.AS.*', () => {
+    const day = only(extractSettings(autoCard(2, [
+      { label: 'S.AS.MinPress',  values: [4],  physMin: 4, physMax: 20 },
+      { label: 'S.AS.MaxPress',  values: [20], physMin: 4, physMax: 20 },
+      { label: 'S.AFH.MinPress', values: [6],  physMin: 4, physMax: 20 },
+      { label: 'S.AFH.MaxPress', values: [12], physMin: 4, physMax: 20 },
+    ]), 'AirSense 11 AutoSet'));
+    expect(day.papMode).toBe('AutoSet');
+    expect(day.epap).toBeCloseTo(6, 1);
+    expect(day.ipap).toBeCloseTo(12, 1);
+  });
+
+  it('keeps the untrusted guard when the range signals are missing', () => {
+    const day = only(extractSettings(autoCard(1, []), 'AirSense 11 AutoSet'));
+    expect(day.settingsSource).toBe('unavailable');
+    expect(day.unavailableReason).toBe('untrusted_autoset_range');
+  });
+
+  it('keeps the untrusted guard for an implausible range (min above max)', () => {
+    const day = only(extractSettings(autoCard(1, [
+      { label: 'S.AS.MinPress', values: [15], physMin: 4, physMax: 20 },
+      { label: 'S.AS.MaxPress', values: [5],  physMin: 4, physMax: 20 },
+    ]), 'AirSense 11 AutoSet'));
+    expect(day.settingsSource).toBe('unavailable');
+  });
+
+  it('AirSense 11 fixed CPAP (mode 3) is trusted and reads S.C.Press (#655)', () => {
+    const day = only(extractSettings(autoCard(3, []), 'AirSense 11 AutoSet'));
+    expect(day.papMode).toBe('CPAP');
+    expect(day.settingsSource).toBe('extracted');
+    expect(day.ipap).toBeCloseTo(10, 1);
+  });
+});
+
+describe('isResMedElevenSeries — numeric model numbers (#1053 follow-up)', () => {
+  it('reads a numeric model number of 39000 or higher as 11-series', () => {
+    expect(isResMedElevenSeries('39000')).toBe(true);
+    expect(isResMedElevenSeries('39117')).toBe(true);
+    expect(resolveResMedMode(3, '39117')).toBe('CPAP');
+  });
+
+  it('keeps a lower numeric model number and Unknown on the 10-series enum', () => {
+    expect(isResMedElevenSeries('37028')).toBe(false);
+    expect(isResMedElevenSeries('Unknown')).toBe(false);
+    expect(resolveResMedMode(3, '37028')).toBe('BiPAP');
+  });
+
+  it('still matches by product name', () => {
+    expect(isResMedElevenSeries('AirSense 11 AutoSet')).toBe(true);
+    expect(isResMedElevenSeries('AirCurve_11_VAuto')).toBe(true);
+    expect(isResMedElevenSeries('AirSense 10 AutoSet')).toBe(false);
+  });
+});
+
+describe('retranslateSettings matches extraction on the tricky signal sets (#1086)', () => {
+  const strip = <T extends { extendedSettings?: unknown }>(x: T) => {
+    const { extendedSettings: _e, ...rest } = x;
+    return rest;
+  };
+  const check = (buf: ArrayBuffer, model: string) => {
+    const { settings, raw } = extractSettingsWithRaw(buf, model);
+    const dates = Object.keys(settings);
+    expect(dates.length).toBeGreaterThan(0);
+    for (const d of dates) {
+      expect(strip(retranslateSettings(raw[d]!, model, d)!)).toEqual(strip(settings[d]!));
+    }
+  };
+
+  it('AirCurve 11 card with both S.VA.* and S.S.* across a VAuto and a non-VAuto day', () => {
+    check(buildSTRBuffer([
+      { label: 'Date',         values: [0, 1],     physMin: 0, physMax: 36500 },
+      { label: 'TgtIPAP.50',   values: [14, 14],   physMin: 4, physMax: 25 },
+      { label: 'TgtEPAP.50',   values: [8, 8],     physMin: 4, physMax: 25 },
+      { label: 'Mode',         values: [8, 4],     physMin: 0, physMax: 10 },
+      { label: 'S.S.Trigger',  values: [1, 1],     physMin: 1, physMax: 5 },
+      { label: 'S.S.Cycle',    values: [4, 4],     physMin: 0, physMax: 4 },
+      { label: 'S.S.TiMax',    values: [2.5, 2.5], physMin: 0, physMax: 4 },
+      { label: 'S.VA.Trigger', values: [2, 2],     physMin: 0, physMax: 4 },
+      { label: 'S.VA.Cycle',   values: [3, 3],     physMin: 1, physMax: 5 },
+      { label: 'S.VA.TiMax',   values: [1.8, 1.8], physMin: 0, physMax: 4 },
+      { label: 'S.RiseTime',   values: [2, 2],     physMin: 0, physMax: 6 },
+      // Set pressures for the S-mode day: a stored fixed-bilevel row without them needs the card (#1863).
+      { label: 'S.S.EPAP',     values: [8, 8],     physMin: 3, physMax: 25 },
+      { label: 'S.S.IPAP',     values: [14, 14],   physMin: 4, physMax: 25 },
+    ]), 'AirCurve11VAuto');
+  });
+
+  it('AirSense AutoSet with an S.AS range and EPR', () => {
+    check(buildSTRBuffer([
+      { label: 'Date',            values: [0],  physMin: 0, physMax: 36500 },
+      { label: 'S.C.Press',       values: [10], physMin: 4, physMax: 20 },
+      { label: 'S.EPR.Level',     values: [2],  physMin: 0, physMax: 3 },
+      { label: 'S.EPR.EPREnable', values: [1],  physMin: 0, physMax: 1 },
+      { label: 'Mode',            values: [1],  physMin: 0, physMax: 20 },
+      { label: 'S.AS.MinPress',   values: [5],  physMin: 4, physMax: 20 },
+      { label: 'S.AS.MaxPress',   values: [15], physMin: 4, physMax: 20 },
+    ]), 'AirSense 11 AutoSet');
+  });
+});
+
+// ============================================================
+// #1626: VAuto pressure support is the set S.VA.PS, not the gap between two nightly medians
+// ============================================================
+
+describe('extractSettings — AirCurve VAuto pressure support (#1626)', () => {
+  const vauto = (extra: { label: string; values: number[]; physMin: number; physMax: number }[]) => buildSTRBuffer([
+    { label: 'Date',       values: [0],     physMin: 0, physMax: 36500 },
+    { label: 'TgtIPAP.50', values: [12.36], physMin: 0, physMax: 30 },
+    { label: 'TgtEPAP.50', values: [7.32],  physMin: 0, physMax: 30 },
+    { label: 'Mode',       values: [6],     physMin: 0, physMax: 10 },
+    ...extra,
+  ]);
+  const only = (r: ReturnType<typeof extractSettings>) => r[Object.keys(r)[0]!]!;
+
+  it('reads the set PS when the card carries S.VA.PS (median gap 5.04 would show 5.1)', () => {
+    const s = only(extractSettings(vauto([{ label: 'S.VA.PS', values: [5], physMin: 0, physMax: 25 }]), 'AirCurve 10 VAuto'));
+    expect(s.papMode).toBe('VAuto');
+    expect(s.pressureSupport).toBe(5);
+  });
+
+  it('falls back to the median gap when the card has no S.VA.PS', () => {
+    const s = only(extractSettings(vauto([]), 'AirCurve 10 VAuto'));
+    expect(s.pressureSupport).toBeCloseTo(5.1, 1);
+  });
+
+  it('a stored raw row keeps S.VA.PS and re-translates to the set PS (#1086 path)', () => {
+    const { settings, raw } = extractSettingsWithRaw(vauto([{ label: 'S.VA.PS', values: [3], physMin: 0, physMax: 25 }]), 'AirCurve 10 VAuto');
+    const date = Object.keys(settings)[0]!;
+    expect(settings[date]!.pressureSupport).toBe(3);
+    expect(raw[date]!.labels).toContain('S.VA.PS');
+    expect(retranslateSettings(raw[date]!, 'AirCurve 10 VAuto', date)!.pressureSupport).toBe(3);
+  });
+});
+
+// ============================================================
+// #1733: 11-series cards store Trigger and Cycle one-based (1 = very low ...
+// 5 = very high). OSCAR's ResMed loader subtracts one on every 11-series
+// device (model number 39000 and up) before the shared 0-4 table, for the
+// S.S.* (S/ST) and S.VA.* (VAuto) signals alike. Every captured card declares
+// 0-16 for these signals (#952), so the header cannot tell the scale apart.
+// ============================================================
+
+describe('extractSettings: 11-series Trigger/Cycle are one-based (#1733)', () => {
+  const ENUM_RANGE = { physMin: 0, physMax: 16 };
+  const airCurve = (mode: number, signals: { label: string; values: number[]; physMin?: number; physMax?: number }[]) =>
+    buildSTRBuffer([
+      { label: 'Date',       values: [0],    physMin: 0, physMax: 36500 },
+      { label: 'TgtIPAP.50', values: [14],   physMin: 4, physMax: 25 },
+      { label: 'TgtEPAP.50', values: [8],    physMin: 4, physMax: 25 },
+      { label: 'Mode',       values: [mode], physMin: 0, physMax: 10 },
+      ...signals,
+    ]);
+  const only = (r: ReturnType<typeof extractSettings>) => r[Object.keys(r)[0]!]!;
+
+  it('an AirCurve 11 VAuto night set Medium/Medium reads medium, not high (the report)', () => {
+    const day = only(extractSettings(airCurve(8, [
+      { label: 'S.VA.Trigger', values: [3], ...ENUM_RANGE },
+      { label: 'S.VA.Cycle',   values: [3], ...ENUM_RANGE },
+    ]), 'AirCurve 11 VAuto'));
+    expect(day.papMode).toBe('VAuto');
+    expect(day.trigger).toBe('medium');
+    expect(day.cycle).toBe('medium');
+  });
+
+  it('an AirCurve 11 S-mode night reads S.S.* on the same one-based scale', () => {
+    const day = only(extractSettings(airCurve(4, [
+      { label: 'S.S.Trigger',  values: [3], ...ENUM_RANGE },
+      { label: 'S.S.Cycle',    values: [2], ...ENUM_RANGE },
+      { label: 'S.VA.Trigger', values: [5], ...ENUM_RANGE },
+      { label: 'S.VA.Cycle',   values: [5], ...ENUM_RANGE },
+    ]), 'AirCurve 11 VAuto'));
+    expect(day.trigger).toBe('medium');
+    expect(day.cycle).toBe('low');
+  });
+
+  it('maps the full 1-5 range on an 11-series card', () => {
+    const labels = [1, 2, 3, 4, 5].map((raw) => only(extractSettings(airCurve(8, [
+      { label: 'S.VA.Trigger', values: [raw], ...ENUM_RANGE },
+    ]), 'AirCurve 11 VAuto')).trigger);
+    expect(labels).toEqual(['very low', 'low', 'medium', 'high', 'very high']);
+  });
+
+  it('subtracts one on 11-series whatever range the header declares', () => {
+    const declared = (physMin: number, physMax: number) => only(extractSettings(airCurve(8, [
+      { label: 'S.VA.Trigger', values: [3], physMin, physMax },
+    ]), 'AirCurve 11 VAuto')).trigger;
+    expect(declared(0, 4)).toBe('medium');
+    expect(declared(1, 5)).toBe('medium');
+    expect(declared(0, 16)).toBe('medium');
+  });
+
+  it('keeps the 10-series zero-based scale (AirCurve 10 reads S.Trigger as OSCAR does)', () => {
+    const day = only(extractSettings(airCurve(6, [
+      { label: 'S.Trigger', values: [2], ...ENUM_RANGE },
+      { label: 'S.Cycle',   values: [3], ...ENUM_RANGE },
+    ]), 'AirCurve 10 VAuto'));
+    expect(day.papMode).toBe('VAuto');
+    expect(day.trigger).toBe('medium');
+    expect(day.cycle).toBe('high');
+  });
+
+  it('a stored raw row re-translates to the one-based label (#1086 path)', () => {
+    const { settings, raw } = extractSettingsWithRaw(airCurve(8, [
+      { label: 'S.VA.Trigger', values: [3], ...ENUM_RANGE },
+      { label: 'S.VA.Cycle',   values: [4], ...ENUM_RANGE },
+    ]), 'AirCurve 11 VAuto');
+    const date = Object.keys(settings)[0]!;
+    const fresh = retranslateSettings(raw[date]!, 'AirCurve 11 VAuto', date)!;
+    expect(fresh.trigger).toBe('medium');
+    expect(fresh.cycle).toBe('high');
+  });
+});
+
+// ============================================================
+// #1863: AirCurve 11 VAuto running S mode. Identity from the card's own files,
+// set pressures for fixed bilevel, one-based on/off switches on the 11-series.
+// ============================================================
+
+describe('parseIdentification: AirCurve 11 identity files (#1863)', () => {
+  const FAKE_SERIAL = '00000000000';
+  const identificationJson = (product: Record<string, string>) =>
+    JSON.stringify({ FlowGenerator: { IdentificationProfiles: { Product: { SerialNumber: FAKE_SERIAL, ...product } } } });
+  const currentSettings = JSON.stringify({
+    FlowGenerator: {
+      SettingProfiles: {
+        ActiveProfiles: { TherapyProfile: 'SpontProfile' },
+        TherapyProfiles: { SpontProfile: { TargetInspiratoryPressure: 15.0, TargetExpiratoryPressure: 11.0 } },
+      },
+    },
+  });
+
+  it('reads the product name from Identification.json', () => {
+    expect(parseIdentification(identificationJson({ ProductCode: '39494', ProductName: 'AirCurve 11 VAuto' }), currentSettings))
+      .toBe('AirCurve 11 VAuto');
+  });
+
+  it('a name-less CurrentSettings.json stays Unknown, no device text is invented', () => {
+    expect(parseIdentification(currentSettings, currentSettings)).toBe('Unknown');
+    expect(parseIdentification('', currentSettings)).toBe('Unknown');
+  });
+
+  it('a CurrentSettings.json without the 11-series shape stays Unknown', () => {
+    expect(parseIdentification('', JSON.stringify({ SomethingElse: {} }))).toBe('Unknown');
+  });
+});
+
+describe('extractSettings: fixed bilevel shows the set pressures (#1863)', () => {
+  const sMode = (opts: { setSignals?: boolean; mode?: number; model?: 'eleven' | 'ten'; extra?: { label: string; values: number[]; physMin: number; physMax: number }[] } = {}) => {
+    const { setSignals = true, mode = 4, model = 'eleven', extra = [] } = opts;
+    const p = model === 'eleven' ? 'S.S.' : 'S.BL.';
+    return buildSTRBuffer([
+      { label: 'Date',          values: [0],     physMin: 0, physMax: 36500 },
+      { label: 'TgtIPAP.50',    values: [15.0],  physMin: 0, physMax: 30 },
+      { label: 'TgtEPAP.50',    values: [10.92], physMin: 0, physMax: 30 },
+      { label: 'Mode',          values: [mode],  physMin: 0, physMax: 10 },
+      ...(setSignals ? [
+        { label: `${p}EPAP`, values: [11], physMin: 3, physMax: 25 },
+        { label: `${p}IPAP`, values: [15], physMin: 4, physMax: 25 },
+      ] : []),
+      ...extra,
+      // The inactive VAuto slots hold other values and must never be read on an S night.
+      { label: 'S.VA.MaxIPAP',  values: [18],    physMin: 0, physMax: 30 },
+      { label: 'S.VA.MinEPAP',  values: [7],     physMin: 0, physMax: 30 },
+      { label: 'S.VA.PS',       values: [6],     physMin: 0, physMax: 25 },
+    ]);
+  };
+  const only = (r: ReturnType<typeof extractSettings>) => r[Object.keys(r)[0]!]!;
+
+  it('11-series S night: EPAP 11, IPAP 15, PS 4 while the medians read 10.9 / 15 and S.VA.* holds other values', () => {
+    const day = only(extractSettings(sMode(), 'AirCurve 11 VAuto'));
+    expect(day.papMode).toBe('BiPAP');
+    expect(day.epap).toBe(11);
+    expect(day.ipap).toBe(15);
+    expect(day.pressureSupport).toBe(4);
+  });
+
+  it('10-series fixed bilevel reads S.BL.EPAP / S.BL.IPAP', () => {
+    const day = only(extractSettings(sMode({ model: 'ten', mode: 3 }), 'AirCurve 10 ST'));
+    expect(day.papMode).toBe('BiPAP');
+    expect(day.epap).toBe(11);
+    expect(day.ipap).toBe(15);
+    expect(day.pressureSupport).toBe(4);
+  });
+
+  it('falls back to the nightly medians when the card has no set signal for the mode', () => {
+    const day = only(extractSettings(sMode({ setSignals: false }), 'AirCurve 11 VAuto'));
+    expect(day.epap).toBeCloseTo(10.9, 1);
+    expect(day.ipap).toBeCloseTo(15, 1);
+    expect(day.pressureSupport).toBeCloseTo(4.1, 1);
+  });
+
+  it('a VAuto night on the same card is left on the auto-mode read (S.S.* ignored)', () => {
+    const day = only(extractSettings(sMode({ mode: 8 }), 'AirCurve 11 VAuto'));
+    expect(day.papMode).toBe('VAuto');
+    expect(day.epap).toBeCloseTo(10.9, 1);
+    expect(day.pressureSupport).toBe(6);
+  });
+
+  // Unknown model: 11-series only when an 11-series-only label (S.S.Trigger etc.) is present.
+  const trigger = [{ label: 'S.S.Trigger', values: [3], physMin: 0, physMax: 16 }];
+  const rampOn = { label: 'S.RampEnable', values: [1], physMin: 0, physMax: 2 };
+
+  it('Unknown model with S.S.Trigger present reads on the one-based 11-series rules', () => {
+    const day = only(extractSettings(sMode({ extra: [...trigger, rampOn] }), 'Unknown'));
+    expect(day.papMode).toBe('BiPAP');
+    expect(day.epap).toBe(11);
+    expect(day.ipap).toBe(15);
+    expect(day.trigger).toBe('medium');
+    expect(day.rampEnabled).toBe(false);
+  });
+
+  it('Unknown model with only S.S.EPAP / S.S.IPAP stays on the zero-based 10-series rules', () => {
+    const day = only(extractSettings(sMode({ extra: [rampOn] }), 'Unknown'));
+    expect(day.rampEnabled).toBe(true);
+    expect(day.epap).toBeCloseTo(10.9, 1);
+  });
+
+  it('a stored raw row re-translates to the set pressures (#1086 path)', () => {
+    // Stored by a build that read the medians: re-derive from the stored row only.
+    const { settings, raw } = extractSettingsWithRaw(sMode(), 'AirCurve 11 VAuto');
+    const date = Object.keys(settings)[0]!;
+    expect(raw[date]!.labels).toEqual(expect.arrayContaining(['S.S.EPAP', 'S.S.IPAP']));
+    const fresh = retranslateSettings(raw[date]!, 'AirCurve 11 VAuto', date)!;
+    expect(fresh.epap).toBe(11);
+    expect(fresh.pressureSupport).toBe(4);
+    // A night stored with device 'Unknown' re-translates on the 11-series rules via an 11-series-only label.
+    const withTrigger = extractSettingsWithRaw(sMode({ extra: trigger }), 'AirCurve 11 VAuto');
+    const unknown = retranslateSettings(withTrigger.raw[date]!, 'Unknown', date)!;
+    expect(unknown.epap).toBe(11);
+    expect(unknown.papMode).toBe('BiPAP');
+    // Without one, EPAP/IPAP alone do not place the series: the row has no S.BL.* set pressures,
+    // so the night needs the card again instead of showing the medians as current.
+    expect(retranslateSettings(raw[date]!, 'Unknown', date)).toBeNull();
+  });
+});
+
+describe('extractSettings: on/off switches are one-based on the 11-series (#1863)', () => {
+  const card = (switches: { label: string; value: number }[], extra: { label: string; values: number[]; physMin?: number; physMax?: number }[] = []) =>
+    buildSTRBuffer([
+      { label: 'Date',       values: [0],   physMin: 0, physMax: 36500 },
+      { label: 'TgtIPAP.50', values: [15],  physMin: 0, physMax: 30 },
+      { label: 'TgtEPAP.50', values: [11],  physMin: 0, physMax: 30 },
+      { label: 'Mode',       values: [4],   physMin: 0, physMax: 10 },
+      ...switches.map((s) => ({ label: s.label, values: [s.value], physMin: 0, physMax: 2 })),
+      ...extra,
+    ]);
+  const only = (r: ReturnType<typeof extractSettings>) => r[Object.keys(r)[0]!]!;
+
+  const cases: { label: string; field: 'easyBreathe' | 'rampEnabled' | 'smartStart' | 'climateControlAuto' }[] = [
+    { label: 'S.S.EasyBreathe', field: 'easyBreathe' },
+    { label: 'S.RampEnable', field: 'rampEnabled' },
+    { label: 'S.SmartStart', field: 'smartStart' },
+  ];
+
+  for (const { label, field } of cases) {
+    it(`${label}: 11-series raw 1 is Off and raw 2 is On`, () => {
+      expect(only(extractSettings(card([{ label, value: 1 }]), 'AirCurve 11 VAuto'))[field]).toBe(false);
+      expect(only(extractSettings(card([{ label, value: 2 }]), 'AirCurve 11 VAuto'))[field]).toBe(true);
+    });
+    it(`${label}: 10-series raw 0 is Off and raw 1 is On (unchanged)`, () => {
+      expect(only(extractSettings(card([{ label, value: 0 }]), 'AirCurve 10 ST'))[field]).toBe(false);
+      expect(only(extractSettings(card([{ label, value: 1 }]), 'AirCurve 10 ST'))[field]).toBe(true);
+    });
+  }
+
+  it('S.ClimateControl: 11-series raw 1 is Auto, raw 2 Manual; pins the pre-existing 10-series reading (under review, not asserted correct)', () => {
+    expect(only(extractSettings(card([{ label: 'S.ClimateControl', value: 1 }]), 'AirCurve 11 VAuto')).climateControlAuto).toBe(true);
+    expect(only(extractSettings(card([{ label: 'S.ClimateControl', value: 2 }]), 'AirCurve 11 VAuto')).climateControlAuto).toBe(false);
+    // Pre-existing 10-series mapping, believed inverted and under review: pinned only to show #1863 did not change it.
+    expect(only(extractSettings(card([{ label: 'S.ClimateControl', value: 0 }]), 'AirCurve 10 ST')).climateControlAuto).toBe(false);
+    expect(only(extractSettings(card([{ label: 'S.ClimateControl', value: 1 }]), 'AirCurve 10 ST')).climateControlAuto).toBe(true);
+  });
+
+  it('EPR enable: 11-series raw 1 is Off (no EPAP drop) and raw 2 is On', () => {
+    const cpap = (enable: number, model: string) => only(extractSettings(buildSTRBuffer([
+      { label: 'Date',            values: [0],      physMin: 0, physMax: 36500 },
+      { label: 'S.C.Press',       values: [9],      physMin: 4, physMax: 20 },
+      { label: 'S.EPR.Level',     values: [2],      physMin: 0, physMax: 3 },
+      { label: 'S.EPR.EPREnable', values: [enable], physMin: 0, physMax: 2 },
+      { label: 'Mode',            values: [0],      physMin: 0, physMax: 10 },
+    ]), model));
+    expect(cpap(1, 'AirSense 11 AutoSet').epap).toBeCloseTo(9, 1);
+    expect(cpap(2, 'AirSense 11 AutoSet').epap).toBeCloseTo(7, 1);
+    expect(cpap(0, 'AirSense 10 AutoSet').epap).toBeCloseTo(9, 1);
+    expect(cpap(1, 'AirSense 10 AutoSet').epap).toBeCloseTo(7, 1);
+  });
+
+  it('S mode with EasyBreathe On shows no rise time; Off shows the stored rise time', () => {
+    const rise = [{ label: 'S.S.RiseTime', values: [300], physMin: 0, physMax: 900 }];
+    expect(only(extractSettings(card([{ label: 'S.S.EasyBreathe', value: 2 }], rise), 'AirCurve 11 VAuto')).riseTime).toBeNull();
+    expect(only(extractSettings(card([{ label: 'S.S.EasyBreathe', value: 1 }], rise), 'AirCurve 11 VAuto')).riseTime).toBe(300);
+  });
+
+  it('Trigger and Cycle raw 4 read high on the 11-series and very high on the 10-series', () => {
+    const tc = [
+      { label: 'S.S.Trigger', values: [4], physMin: 0, physMax: 16 },
+      { label: 'S.S.Cycle',   values: [4], physMin: 0, physMax: 16 },
+    ];
+    const eleven = only(extractSettings(card([], tc), 'AirCurve 11 VAuto'));
+    expect(eleven.trigger).toBe('high');
+    expect(eleven.cycle).toBe('high');
+    const tenTc = [
+      { label: 'S.Trigger', values: [4], physMin: 0, physMax: 16 },
+      { label: 'S.Cycle',   values: [4], physMin: 0, physMax: 16 },
+    ];
+    const ten = only(extractSettings(card([], tenTc), 'AirCurve 10 ST'));
+    expect(ten.trigger).toBe('very high');
+    expect(ten.cycle).toBe('very high');
   });
 });

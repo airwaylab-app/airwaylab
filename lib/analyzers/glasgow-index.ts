@@ -13,14 +13,50 @@ interface FlowSession {
 }
 
 // --- Constants (from FlowLimits.js) ---
-const MIN_WINDOW = 25;
+// The original FlowLimits.js was written against 25 Hz ResMed flow. Every
+// sample-count constant below is therefore a DURATION expressed in 25 Hz
+// samples; REFERENCE_RATE makes that explicit so non-25 Hz devices
+// (Löwenstein Prisma records flow at 5 Hz, #636) can rescale the windows to
+// the same physical durations. At samplingRate 25 the scale factor is exactly
+// 1 and every derived value equals the original constant, so ResMed scores
+// are bit-identical to the original port.
+const REFERENCE_RATE = 25; // Hz the original constants were calibrated at
+const MIN_WINDOW = 25; // 1.0 s at 25 Hz
 const GREY_ZONE_LOWER = -10;
 const GREY_ZONE_UPPER = 5;
 const TOP_THRESHOLD_PERCENT_90 = 0.9;
 const MIN_PEAK_BUMP = 1;
-const EXTRAPOLATION_SAMPLES = 25;
-const AMP_WINDOW_LEN = 5;
-const MILLIS_PER_SAMPLE = 40; // 25 Hz
+const EXTRAPOLATION_SAMPLES = 25; // 1.0 s at 25 Hz
+const AMP_WINDOW_LEN = 5; // a window of 5 BREATHS, not samples — rate-invariant
+const MIN_INSP_SAMPLES = 8; // minimum inspiration length, 0.32 s at 25 Hz
+const SKEW_GATE_SAMPLES = 12; // skew/topHeavy need > ~0.5 s of inspiration at 25 Hz
+const NO_PAUSE_SAMPLES = 10; // "no pause" = pre-inspiration rest under 0.4 s at 25 Hz
+
+/** Sample-count windows for one sampling rate; all durations preserved. */
+interface TimeBase {
+  minWindow: number;
+  extrapolationSamples: number;
+  minInspSamples: number;
+  skewGateSamples: number;
+  noPauseSamples: number;
+  millisPerSample: number;
+}
+
+function timeBaseFor(samplingRate: number): TimeBase {
+  // A missing/invalid rate falls back to the reference: exactly what the
+  // engine silently assumed for every input before rates were honored.
+  const rate =
+    Number.isFinite(samplingRate) && samplingRate > 0 ? samplingRate : REFERENCE_RATE;
+  const scale = rate / REFERENCE_RATE;
+  return {
+    minWindow: Math.max(1, Math.round(MIN_WINDOW * scale)),
+    extrapolationSamples: Math.max(1, Math.round(EXTRAPOLATION_SAMPLES * scale)),
+    minInspSamples: Math.max(1, Math.round(MIN_INSP_SAMPLES * scale)),
+    skewGateSamples: Math.max(1, Math.round(SKEW_GATE_SAMPLES * scale)),
+    noPauseSamples: Math.max(1, Math.round(NO_PAUSE_SAMPLES * scale)),
+    millisPerSample: 1000 / rate,
+  };
+}
 
 // --- Internal types ---
 interface Inspiration {
@@ -42,35 +78,57 @@ interface Inspiration {
 /**
  * Compute the Glasgow Index for a single EDF session.
  * Returns 9 component scores (each 0-1) and an overall score (0-9).
+ *
+ * samplingRate rescales the port's time windows to the input's sample rate
+ * (#636 review): the argument used to be ignored, so 5 Hz Prisma flow had
+ * every time-based part of the score computed 5x off (breath rate, pause
+ * detection, minimum breath length, the minima window). 25 Hz input is
+ * bit-identical to the original port; see REFERENCE_RATE.
  */
-export function computeGlasgowIndex(flowData: Float32Array, _samplingRate: number): GlasgowComponents {
+export function computeGlasgowIndex(flowData: Float32Array, samplingRate: number): GlasgowComponents {
+  return scoreSession(flowData, samplingRate) ?? emptyComponents();
+}
+
+/**
+ * Score one session, or null when it holds nothing to score: flow shorter
+ * than the minima window allows, or no inspiration found in it (#292).
+ * computeGlasgowIndex shows that as all zeros; computeNightGlasgow leaves it
+ * out of the night average.
+ */
+function scoreSession(flowData: Float32Array, samplingRate: number): GlasgowComponents | null {
+  const tb = timeBaseFor(samplingRate);
   const len = flowData.length;
-  if (len < MIN_WINDOW * 4) {
-    return emptyComponents();
+  if (len < tb.minWindow * 4) {
+    return null;
   }
 
   // Step 1: Find expiration minimums
-  const isMin = findMins(flowData);
+  const isMin = findMins(flowData, tb);
 
   // Step 2: Find inspirations and their characteristics
-  const inspirations = findInspirations(flowData);
+  const inspirations = findInspirations(flowData, tb);
 
   if (inspirations.length === 0) {
-    return emptyComponents();
+    return null;
   }
 
   // Step 3: Match expirations to inspirations (cycle-based indicators)
-  calcCycleBasedIndicators(flowData, isMin, inspirations);
+  calcCycleBasedIndicators(flowData, isMin, inspirations, tb);
 
   // Step 4: Calculate amplitude variance
-  inspirationAmplitude(inspirations);
+  inspirationAmplitude(inspirations, tb);
 
   // Step 5: Score each inspiration and compute cumulative indices
-  return prepIndices(inspirations);
+  return prepIndices(inspirations, tb);
 }
 
 /**
  * Compute weighted Glasgow Index for a multi-session night.
+ *
+ * A session with nothing to score (see scoreSession) carries no breath shape,
+ * so it stays out of the average and out of the duration total (#292). Counted
+ * as all zeros it pulled the night toward the lowest possible score: 6 h scoring
+ * 4.5 plus a 2 h session without a single inspiration came out as 3.38.
  */
 export function computeNightGlasgow(sessions: FlowSession[]): GlasgowComponents {
   if (sessions.length === 0) return emptyComponents();
@@ -78,12 +136,13 @@ export function computeNightGlasgow(sessions: FlowSession[]): GlasgowComponents 
     return computeGlasgowIndex(sessions[0]!.flowData, sessions[0]!.samplingRate);
   }
 
-  // Duration-weighted average across sessions
+  // Duration-weighted average across the sessions that could be scored
   const results: { gi: GlasgowComponents; duration: number }[] = [];
   let totalDuration = 0;
 
   for (const session of sessions) {
-    const gi = computeGlasgowIndex(session.flowData, session.samplingRate);
+    const gi = scoreSession(session.flowData, session.samplingRate);
+    if (!gi) continue;
     results.push({ gi, duration: session.durationSeconds });
     totalDuration += session.durationSeconds;
   }
@@ -147,15 +206,21 @@ export function computeNightGlasgow(sessions: FlowSession[]): GlasgowComponents 
 // Step 1: Find expiration minimums (peak negative flow)
 // Port of findMins() from FlowLimits.js
 // ============================================================
-function findMins(flowData: Float32Array): Uint8Array {
+function findMins(flowData: Float32Array, tb: TimeBase): Uint8Array {
   const len = flowData.length;
   const isMin = new Uint8Array(len); // 0 = not min, 1 = min
 
-  for (let ptr = MIN_WINDOW; ptr < len - MIN_WINDOW; ptr++) {
+  for (let ptr = tb.minWindow; ptr < len - tb.minWindow; ptr++) {
     let minDetected = true;
     const val = flowData[ptr];
 
-    for (let winPtr = ptr - MIN_WINDOW; winPtr < ptr + MIN_WINDOW - 1; winPtr++) {
+    // The window is asymmetric by one sample (`-1` on the upper bound only):
+    // inherited unchanged from the original FlowLimits.js port. It biases the
+    // comparison window one sample toward the past at every rate, which is
+    // already baked into the 25 Hz scores this engine is validated against —
+    // "fixing" it would change 25 Hz output and break the bit-identical
+    // guarantee for a sub-sample boundary effect with no clinical weight.
+    for (let winPtr = ptr - tb.minWindow; winPtr < ptr + tb.minWindow - 1; winPtr++) {
       if (flowData[winPtr]! < val!) {
         minDetected = false;
         break;
@@ -174,7 +239,7 @@ function findMins(flowData: Float32Array): Uint8Array {
 // Step 2: Find inspirations and compute per-breath characteristics
 // Port of findInspirations() from FlowLimits.js
 // ============================================================
-function findInspirations(flowData: Float32Array): Inspiration[] {
+function findInspirations(flowData: Float32Array, tb: TimeBase): Inspiration[] {
   const len = flowData.length;
   const inspirations: Inspiration[] = [];
   let ignoreUntil = 0;
@@ -221,8 +286,8 @@ function findInspirations(flowData: Float32Array): Inspiration[] {
     }
     if (!foundEnd) continue;
 
-    // Minimum inspiration length: 8 samples (~0.32s)
-    if (insp.end! - insp.start! < 8) continue;
+    // Minimum inspiration length: ~0.32s (8 samples at the 25 Hz reference)
+    if (insp.end! - insp.start! < tb.minInspSamples) continue;
 
     insp.midPoint = insp.start! + Math.round((insp.end! - insp.start!) / 2);
 
@@ -273,8 +338,8 @@ function findInspirations(flowData: Float32Array): Inspiration[] {
 
     const inspLen = insp.end! - insp.start!;
 
-    if (inspLen > 12) {
-      // Only compute skew/topHeavy for inspirations > 0.5s
+    if (inspLen > tb.skewGateSamples) {
+      // Only compute skew/topHeavy for inspirations > ~0.5s
       const totalVol = leftVol + rightVol;
       insp.leftPercent = totalVol > 0 ? Math.round((10000 * leftVol) / totalVol) / 100 : 50;
       insp.top90Percent = Math.round((10000 * top90Count) / inspLen) / 100;
@@ -314,7 +379,8 @@ function findInspirations(flowData: Float32Array): Inspiration[] {
 function calcCycleBasedIndicators(
   flowData: Float32Array,
   isMin: Uint8Array,
-  inspirations: Inspiration[]
+  inspirations: Inspiration[],
+  tb: TimeBase
 ): void {
   // Collect min indices
   const minsAtIndex: number[] = [];
@@ -346,22 +412,23 @@ function calcCycleBasedIndicators(
         insp.linkedMinAt = indexOfMin!;
 
         // Compute pre-rest (pause between expiration and inspiration)
-        if (indexOfMin! + EXTRAPOLATION_SAMPLES < flowData.length) {
+        if (indexOfMin! + tb.extrapolationSamples < flowData.length) {
           const minValue = flowData[indexOfMin!]!;
-          const minValuePlusOneSec = flowData[indexOfMin! + EXTRAPOLATION_SAMPLES]!;
+          const minValuePlusOneSec = flowData[indexOfMin! + tb.extrapolationSamples]!;
 
           if (minValuePlusOneSec < 0) {
             // Extrapolate where expiration would cross zero
             const intersection =
               indexOfMin! +
-              Math.round((EXTRAPOLATION_SAMPLES * minValue) / (minValue - minValuePlusOneSec));
+              Math.round((tb.extrapolationSamples * minValue) / (minValue - minValuePlusOneSec));
             insp.preRest = insp.start - intersection;
           } else {
-            // Too fast — default
-            insp.preRest = -10;
+            // Too fast — default sentinel: a negative sample count below the
+            // no-pause threshold at any rate (was -10, i.e. -0.4s at 25 Hz)
+            insp.preRest = -tb.noPauseSamples;
           }
         } else {
-          insp.preRest = -10;
+          insp.preRest = -tb.noPauseSamples;
         }
 
         nextInspirIdx++;
@@ -377,7 +444,7 @@ function calcCycleBasedIndicators(
 // Step 4: Calculate amplitude variance
 // Port of inspirationAmplitude() from FlowLimits.js
 // ============================================================
-function inspirationAmplitude(inspirations: Inspiration[]): void {
+function inspirationAmplitude(inspirations: Inspiration[], tb: TimeBase): void {
   for (let i = AMP_WINDOW_LEN; i < inspirations.length; i++) {
     // Mean amplitude over window
     let ampMean = 0;
@@ -398,7 +465,7 @@ function inspirationAmplitude(inspirations: Inspiration[]): void {
     const samplesForBreaths = inspirations[i]!.start - inspirations[i - AMP_WINDOW_LEN]!.start;
     if (samplesForBreaths > 0) {
       inspirations[i]!.inspirPerMin = Math.round(
-        (AMP_WINDOW_LEN * 60 * 1000) / (samplesForBreaths * MILLIS_PER_SAMPLE)
+        (AMP_WINDOW_LEN * 60 * 1000) / (samplesForBreaths * tb.millisPerSample)
       );
     }
   }
@@ -408,7 +475,7 @@ function inspirationAmplitude(inspirations: Inspiration[]): void {
 // Step 5: Score each inspiration → cumulative index
 // Port of prepIndices() from FlowLimits.js
 // ============================================================
-function prepIndices(inspirations: Inspiration[]): GlasgowComponents {
+function prepIndices(inspirations: Inspiration[], tb: TimeBase): GlasgowComponents {
   let skewCount = 0;
   let topHeavyCount = 0;
   let flatTopCount = 0;
@@ -447,8 +514,9 @@ function prepIndices(inspirations: Inspiration[]): GlasgowComponents {
       multiPeakCount++;
     }
 
-    // No Pause: preRest < 10 samples (only count linked breaths)
-    if (insp.preRest !== 0 && insp.preRest < 10) {
+    // No Pause: preRest under ~0.4s (10 samples at the 25 Hz reference;
+    // only count linked breaths)
+    if (insp.preRest !== 0 && insp.preRest < tb.noPauseSamples) {
       noPauseCount++;
     }
 

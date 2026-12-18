@@ -13,6 +13,13 @@ import { filterCSLFiles } from '@/lib/parsers/night-grouper';
 function buildCSLBuffer(annotations: { onset: number; label: string }[], options?: {
   numDataRecords?: number;
   recordDuration?: number;
+  /** Write this raw string into the numDataRecords header field instead of the
+   * true record count, for #1018 record-count-repair tests (a header that lies
+   * about how many records the buffer holds). */
+  headerRecordsOverride?: string;
+  /** Zero-filled bytes appended after the last complete record, to test that a
+   * partial trailing record is ignored rather than counted. */
+  extraTrailingBytes?: number;
 }): ArrayBuffer {
   const numDataRecords = options?.numDataRecords ?? 1;
   const recordDuration = options?.recordDuration ?? 3600; // 1 hour default
@@ -41,7 +48,7 @@ function buildCSLBuffer(annotations: { onset: number; label: string }[], options
   const headerBytes = 256 + numSignals * 256;
   const samplesPerRecord = paddedSize / 2;
   const dataSize = numDataRecords * paddedSize;
-  const totalSize = headerBytes + dataSize;
+  const totalSize = headerBytes + dataSize + (options?.extraTrailingBytes ?? 0);
 
   const buf = new ArrayBuffer(totalSize);
   const view = new Uint8Array(buf);
@@ -55,7 +62,7 @@ function buildCSLBuffer(annotations: { onset: number; label: string }[], options
   writeField(view, encoder, 176, '22.00.00', 8);                    // startTime
   writeField(view, encoder, 184, String(headerBytes).padEnd(8), 8); // headerBytes
   writeField(view, encoder, 192, 'EDF+C'.padEnd(44), 44);           // reserved (EDF+C = continuous)
-  writeField(view, encoder, 236, String(numDataRecords).padEnd(8), 8); // numDataRecords
+  writeField(view, encoder, 236, (options?.headerRecordsOverride ?? String(numDataRecords)).padEnd(8), 8); // numDataRecords
   writeField(view, encoder, 244, String(recordDuration).padEnd(8), 8); // recordDuration
   writeField(view, encoder, 252, String(numSignals).padEnd(4), 4);  // numSignals
 
@@ -211,6 +218,82 @@ describe('CSL Parser', () => {
       ]));
 
       // The timekeeping TAL is included in buildCSLBuffer already
+      expect(result).not.toBeNull();
+      expect(result!.episodeCount).toBe(1);
+    });
+  });
+
+  describe('parseCSL — #1018 record-count repair', () => {
+    const recordDuration = 30;
+    const actualRecords = 20;
+    // Unpaired CSR Start: its episode closes at the recording's total duration,
+    // which is derived from the (possibly repaired) record count — a direct
+    // probe of whether the repaired count, not the lying header, was used.
+    const unpairedStart = [{ onset: 100, label: 'CSR Start' }];
+
+    it('recovers the full duration when the header says -1 (unknown)', () => {
+      const result = parseCSL(buildCSLBuffer(unpairedStart, {
+        numDataRecords: actualRecords,
+        recordDuration,
+        headerRecordsOverride: '-1',
+      }));
+      expect(result).not.toBeNull();
+      expect(result!.episodes[0]!.endSec).toBe(actualRecords * recordDuration);
+    });
+
+    it('recovers the full duration when the header says 0', () => {
+      const result = parseCSL(buildCSLBuffer(unpairedStart, {
+        numDataRecords: actualRecords,
+        recordDuration,
+        headerRecordsOverride: '0',
+      }));
+      expect(result).not.toBeNull();
+      expect(result!.episodes[0]!.endSec).toBe(actualRecords * recordDuration);
+    });
+
+    it('treats a non-numeric header value as unknown and derives from file size', () => {
+      const result = parseCSL(buildCSLBuffer(unpairedStart, {
+        numDataRecords: actualRecords,
+        recordDuration,
+        headerRecordsOverride: 'abcdefgh',
+      }));
+      expect(result).not.toBeNull();
+      expect(result!.episodes[0]!.endSec).toBe(actualRecords * recordDuration);
+    });
+
+    it('recovers extra records when the header undercounts by a whole-record surplus', () => {
+      const result = parseCSL(buildCSLBuffer(unpairedStart, {
+        numDataRecords: actualRecords,
+        recordDuration,
+        headerRecordsOverride: '5',
+      }));
+      expect(result).not.toBeNull();
+      expect(result!.episodes[0]!.endSec).toBe(actualRecords * recordDuration);
+    });
+
+    it('ignores a partial trailing record beyond the last whole record', () => {
+      const result = parseCSL(buildCSLBuffer(unpairedStart, {
+        numDataRecords: actualRecords,
+        recordDuration,
+        headerRecordsOverride: '-1',
+        extraTrailingBytes: 1,
+      }));
+      expect(result).not.toBeNull();
+      expect(result!.episodes[0]!.endSec).toBe(actualRecords * recordDuration);
+    });
+
+    it('leaves an over-declared header on the existing truncation path (unchanged)', () => {
+      // Buffer only physically holds `actualRecords`; header claims far more.
+      // The pairing itself (not duration-dependent) must still succeed from
+      // the records actually present.
+      const result = parseCSL(buildCSLBuffer([
+        { onset: 100, label: 'CSR Start' },
+        { onset: 200, label: 'CSR End' },
+      ], {
+        numDataRecords: actualRecords,
+        recordDuration,
+        headerRecordsOverride: String(actualRecords + 50),
+      }));
       expect(result).not.toBeNull();
       expect(result!.episodeCount).toBe(1);
     });

@@ -344,6 +344,43 @@ describe('parseBMCFiles — end-to-end', () => {
     expect(result.settings['2026-01-13']!.epap).toBe(12);
   });
 
+  it('reads a card whose file names start with letters, as on a RESmart G3 A20 (#2274)', () => {
+    const serial = 'AB123456';
+    const usr = buildUsrFile('XYAB123456', 'RESmart G3', 'G3.1-');
+    const idx = concatBuffers(
+      buildSharedHeader(0x01, 'XYAB123456'),
+      buildIdxRecord({
+        sequence: 1, year: 2026, month: 1, day: 13,
+        startFileExt: 0, startPacketOffset: 0,
+        endFileExt: 0, endPacketOffset: 60,
+        mode: 0, treatPressureCmH2O: 10,
+      }),
+    );
+    const evt = buildSharedHeader(0x06, 'XYAB123456');
+    const packets: ArrayBuffer[] = [];
+    for (let s = 0; s < 60; s++) {
+      packets.push(buildWaveformPacket({
+        sessionNumber: 1,
+        year: 2026, month: 1, day: 13,
+        hour: 22, minute: 0, second: s,
+        ipapCmH2O: 10, epapCmH2O: 10,
+      }));
+    }
+
+    const result = parseBMCFiles(
+      [
+        { buffer: usr, path: `${serial}.USR` },
+        { buffer: idx, path: `${serial}.IDX` },
+        { buffer: evt, path: `${serial}.EVT` },
+        { buffer: concatBuffers(...packets), path: `${serial}.000` },
+      ],
+      serial,
+    );
+
+    expect(result.sessions.length).toBeGreaterThanOrEqual(1);
+    expect(result.sessions[0]!.flowData.length).toBe(60 * 25);
+  });
+
   it('handles missing USR file gracefully', () => {
     const serial = '11111111';
     const packets: ArrayBuffer[] = [];
@@ -400,6 +437,44 @@ describe('parseBMCFiles — end-to-end', () => {
     expect(result.sessions.length).toBe(2);
   });
 
+  it('splits a session where the device clock steps back, so no session has a negative duration', () => {
+    // A new machine recorded 20 s with its clock 5 hours ahead, then the clock was
+    // set back and 60 s more followed. One valid IDX record covers all 80 packets.
+    const serial = '22734456';
+    const idx = concatBuffers(
+      buildSharedHeader(0x01, 'ES422734456'),
+      buildIdxRecord({
+        sequence: 1, year: 2026, month: 1, day: 13,
+        startFileExt: 0, startPacketOffset: 0,
+        endFileExt: 0, endPacketOffset: 79,
+        mode: 0, treatPressureCmH2O: 12,
+      }),
+    );
+    const packets: ArrayBuffer[] = [];
+    for (let s = 0; s < 20; s++) {
+      packets.push(buildWaveformPacket({
+        sessionNumber: 1, year: 2026, month: 1, day: 14,
+        hour: 3, minute: 0, second: s, ipapCmH2O: 12, epapCmH2O: 12,
+      }));
+    }
+    for (let s = 0; s < 60; s++) {
+      packets.push(buildWaveformPacket({
+        sessionNumber: 1, year: 2026, month: 1, day: 13,
+        hour: 22, minute: 0, second: s, ipapCmH2O: 12, epapCmH2O: 12,
+      }));
+    }
+    const files = [
+      { buffer: idx, path: `${serial}.idx` },
+      { buffer: concatBuffers(...packets), path: `${serial}.000` },
+    ];
+
+    const result = parseBMCFiles(files, serial);
+
+    expect(result.sessions.map((s) => s.durationSeconds)).toEqual([20, 60]);
+    expect(result.sessions.map((s) => s.flowData.length)).toEqual([20 * 25, 60 * 25]);
+    expect(result.sessions[1]!.recordingDate.getHours()).toBe(22);
+  });
+
   it('normalises flow so inspiration is positive', () => {
     const serial = '33333333';
     const packets: ArrayBuffer[] = [];
@@ -430,5 +505,274 @@ describe('parseBMCFiles — end-to-end', () => {
     }
     expect(hasPositive).toBe(true);
     expect(hasNegative).toBe(true);
+  });
+});
+
+describe('parseBMCFiles — unreachable end pointer (#293)', () => {
+  it('stops on a corrupt end pointer over blank ring files and keeps the data read so far', () => {
+    const serial = '22734456';
+    const idxHeader = buildSharedHeader(0x01, 'ES422734456');
+    // End file extension 255 can never be reached: the ring only wraps 0..29.
+    const idxRecord = buildIdxRecord({
+      sequence: 1, year: 2026, month: 1, day: 13,
+      startFileExt: 0, startPacketOffset: 0,
+      endFileExt: 255, endPacketOffset: 100,
+      mode: 0, treatPressureCmH2O: 12,
+    });
+    const idx = concatBuffers(idxHeader, idxRecord);
+
+    // File .000 holds 60 real packets; the rest of the ring is blank 0xFF fill
+    // (a tiny blank buffer per extension is enough: reads past it return null).
+    const packets: ArrayBuffer[] = [];
+    for (let s = 0; s < 60; s++) {
+      packets.push(buildWaveformPacket({
+        sessionNumber: 1, year: 2026, month: 1, day: 13,
+        hour: 22, minute: 0, second: s, ipapCmH2O: 12, epapCmH2O: 12,
+      }));
+    }
+    const files = [
+      { buffer: idx, path: `${serial}.idx` },
+      { buffer: concatBuffers(...packets), path: `${serial}.000` },
+    ];
+    for (let ext = 1; ext <= 29; ext++) {
+      files.push({
+        buffer: new Uint8Array(256).fill(0xFF).buffer,
+        path: `${serial}.${String(ext).padStart(3, '0')}`,
+      });
+    }
+
+    const result = parseBMCFiles(files, serial);
+
+    expect(result.sessions.length).toBe(1);
+    expect(result.sessions[0]!.flowData.length).toBe(60 * 25);
+    expect(result.warnings).toEqual([{ checkpoint: 'bmc_packet_loop_bounded', count: 1 }]);
+  });
+
+  it('reports no warning for a valid card', () => {
+    const serial = '22734456';
+    const idx = concatBuffers(
+      buildSharedHeader(0x01, 'ES422734456'),
+      buildIdxRecord({
+        sequence: 1, year: 2026, month: 1, day: 13,
+        startFileExt: 0, startPacketOffset: 0,
+        endFileExt: 0, endPacketOffset: 20,
+        mode: 0, treatPressureCmH2O: 12,
+      }),
+    );
+    const packets: ArrayBuffer[] = [];
+    for (let s = 0; s < 20; s++) {
+      packets.push(buildWaveformPacket({
+        sessionNumber: 1, year: 2026, month: 1, day: 13,
+        hour: 22, minute: 0, second: s, ipapCmH2O: 12, epapCmH2O: 12,
+      }));
+    }
+    const result = parseBMCFiles([
+      { buffer: idx, path: `${serial}.idx` },
+      { buffer: concatBuffers(...packets), path: `${serial}.000` },
+    ], serial);
+    expect(result.sessions.length).toBe(1);
+    expect(result.warnings).toEqual([]);
+  });
+
+  function threeNightCard(middleEndExt: number) {
+    const serial = '22734456';
+    const nights = [12, 13, 14];
+    const idxRecords = nights.map((day, n) => buildIdxRecord({
+      sequence: n + 1, year: 2026, month: 1, day,
+      startFileExt: 0, startPacketOffset: n * 40,
+      endFileExt: day === 13 ? middleEndExt : 0,
+      endPacketOffset: n * 40 + 39,
+      mode: 0, treatPressureCmH2O: 12,
+    }));
+    const packets: ArrayBuffer[] = [];
+    for (const day of nights) {
+      for (let s = 0; s < 40; s++) {
+        packets.push(buildWaveformPacket({
+          sessionNumber: 1, year: 2026, month: 1, day,
+          hour: 22, minute: 0, second: s, ipapCmH2O: 12, epapCmH2O: 12,
+        }));
+      }
+    }
+    return parseBMCFiles([
+      { buffer: concatBuffers(buildSharedHeader(0x01, 'ES422734456'), ...idxRecords), path: `${serial}.idx` },
+      { buffer: concatBuffers(...packets), path: `${serial}.000` },
+    ], serial);
+  }
+
+  it('does not fold other nights into a record whose end pointer is corrupt', () => {
+    const valid = threeNightCard(0);
+    const corrupt = threeNightCard(255);
+
+    expect(valid.sessions.length).toBe(3);
+    expect(valid.warnings).toEqual([]);
+
+    expect(corrupt.sessions.every(s => s.durationSeconds > 0)).toBe(true);
+    expect(corrupt.sessions.map(s => [s.durationSeconds, s.flowData.length]))
+      .toEqual(valid.sessions.map(s => [s.durationSeconds, s.flowData.length]));
+    expect(corrupt.sessions.map(s => s.recordingDate.getTime()))
+      .toEqual(valid.sessions.map(s => s.recordingDate.getTime()));
+    expect(corrupt.warnings).toEqual([{ checkpoint: 'bmc_packet_loop_bounded', count: 1 }]);
+  });
+
+  /** Card with the given records and packets (hour, minute, second) all in .000. */
+  function cardWith(
+    records: { sequence: number; start: number; endExt: number; end: number; startExt?: number }[],
+    stamps: [number, number, number][],
+  ) {
+    const serial = '22734456';
+    const idxRecords = records.map(r => buildIdxRecord({
+      sequence: r.sequence, year: 2026, month: 1, day: 13,
+      startFileExt: r.startExt ?? 0, startPacketOffset: r.start,
+      endFileExt: r.endExt, endPacketOffset: r.end,
+      mode: 0, treatPressureCmH2O: 12,
+    }));
+    const packets = stamps.map(([hour, minute, second]) => buildWaveformPacket({
+      sessionNumber: 1, year: 2026, month: 1, day: 13,
+      hour, minute, second, ipapCmH2O: 12, epapCmH2O: 12,
+    }));
+    return parseBMCFiles([
+      { buffer: concatBuffers(buildSharedHeader(0x01, 'ES422734456'), ...idxRecords), path: `${serial}.idx` },
+      { buffer: concatBuffers(...packets), path: `${serial}.000` },
+    ], serial);
+  }
+
+  const secondsRun = (hour: number, minute: number, count: number): [number, number, number][] =>
+    Array.from({ length: count }, (_, s) => [hour, minute, s] as [number, number, number]);
+
+  it('keeps both halves of a corrupt record with a pause over 5 minutes', () => {
+    const result = cardWith(
+      [{ sequence: 1, start: 0, endExt: 255, end: 100 }],
+      [...secondsRun(22, 0, 60), ...secondsRun(22, 15, 60)],
+    );
+    expect(result.sessions.length).toBe(2);
+    expect(result.sessions.reduce((n, s) => n + s.durationSeconds, 0)).toBe(120);
+    expect(result.warnings).toEqual([{ checkpoint: 'bmc_packet_loop_bounded', count: 1 }]);
+  });
+
+  it('stops a corrupt record where the next record starts, even within 5 minutes', () => {
+    const result = cardWith(
+      [
+        { sequence: 1, start: 0, endExt: 255, end: 100 },
+        { sequence: 2, start: 60, endExt: 0, end: 119 },
+      ],
+      [...secondsRun(22, 0, 60), ...secondsRun(22, 3, 60)],
+    );
+    expect(result.sessions.length).toBe(2);
+    expect(result.sessions.reduce((n, s) => n + s.durationSeconds, 0)).toBe(120);
+    expect(result.sessions.reduce((n, s) => n + s.flowData.length, 0)).toBe(120 * 25);
+  });
+
+  it('stops a corrupt record when the device clock freezes', () => {
+    const frozen: [number, number, number][] = Array.from({ length: 50 }, () => [22, 0, 19]);
+    const result = cardWith(
+      [{ sequence: 1, start: 0, endExt: 255, end: 100 }],
+      [...secondsRun(22, 0, 20), ...frozen],
+    );
+    expect(result.sessions.length).toBe(1);
+    expect(result.sessions[0]!.flowData.length).toBe(20 * 25);
+  });
+
+  it('keeps reading a corrupt record past a single repeated second', () => {
+    // Packet 100 repeats packet 99's second.
+    const run: [number, number, number][] = [];
+    for (let i = 0; i < 3601; i++) {
+      const sec = i < 100 ? i : i - 1;
+      run.push([22 + Math.floor(sec / 3600), Math.floor(sec / 60) % 60, sec % 60]);
+    }
+    const result = cardWith([{ sequence: 1, start: 0, endExt: 99, end: 100 }], run);
+    const total = result.sessions.reduce((n, s) => n + s.flowData.length, 0);
+    expect(total).toBe(3601 * 25);
+  });
+
+  it('stops a corrupt record after five repeated seconds in a row, not four', () => {
+    const four: [number, number, number][] = Array.from({ length: 4 }, () => [22, 0, 19]);
+    const result = cardWith(
+      [{ sequence: 1, start: 0, endExt: 255, end: 100 }],
+      [...secondsRun(22, 0, 20), ...four, [22, 0, 20], [22, 0, 21]],
+    );
+    expect(result.sessions.reduce((n, s) => n + s.flowData.length, 0)).toBe(26 * 25);
+  });
+
+  const clockRun = (from: number, count: number): [number, number, number][] =>
+    Array.from({ length: count }, (_, i) => {
+      const sec = from + i;
+      return [22 + Math.floor(sec / 3600), Math.floor(sec / 60) % 60, sec % 60] as [number, number, number];
+    });
+
+  it('stops at a run of five repeated seconds even when 3,600 good packets follow', () => {
+    const repeats: [number, number, number][] = Array.from({ length: 5 }, () => [22, 0, 19]);
+    const result = cardWith(
+      [{ sequence: 1, start: 0, endExt: 255, end: 100 }],
+      [...clockRun(0, 20), ...repeats, ...clockRun(20, 3600)],
+    );
+    expect(result.sessions.reduce((n, s) => n + s.flowData.length, 0)).toBe(20 * 25);
+  });
+
+  it('keeps a trailing run of four repeats when a blank packet ends the read', () => {
+    const serial = '22734456';
+    const stamps = [...clockRun(0, 60), ...Array.from({ length: 4 }, () => [22, 0, 59] as [number, number, number])];
+    const packets = stamps.map(([hour, minute, second]) => buildWaveformPacket({
+      sessionNumber: 1, year: 2026, month: 1, day: 13,
+      hour, minute, second, ipapCmH2O: 12, epapCmH2O: 12,
+    }));
+    const blank = new Uint8Array(256).fill(0xFF).buffer;
+    const idx = concatBuffers(
+      buildSharedHeader(0x01, 'ES422734456'),
+      buildIdxRecord({
+        sequence: 1, year: 2026, month: 1, day: 13,
+        startFileExt: 0, startPacketOffset: 0, endFileExt: 255, endPacketOffset: 100,
+        mode: 0, treatPressureCmH2O: 12,
+      }),
+    );
+    const result = parseBMCFiles([
+      { buffer: idx, path: `${serial}.idx` },
+      { buffer: concatBuffers(...packets, blank), path: `${serial}.000` },
+    ], serial);
+    expect(result.sessions.reduce((n, s) => n + s.flowData.length, 0)).toBe(64 * 25);
+  });
+
+  it('ignores a next record whose start file is outside the ring', () => {
+    const result = cardWith(
+      [
+        { sequence: 1, start: 0, endExt: 255, end: 100 },
+        { sequence: 2, start: 60, startExt: 30, endExt: 0, end: 119 },
+      ],
+      secondsRun(22, 0, 120),
+    );
+    // The second record starts outside the ring, so it produces no session.
+    // The damaged night keeps all 120 packets.
+    expect(result.sessions.length).toBe(1);
+    expect(result.sessions[0]!.flowData.length).toBe(120 * 25);
+  });
+
+  it('reads a valid session across the ring wrap (.029 into .000) with no warning', () => {
+    const serial = '22734456';
+    const idx = concatBuffers(
+      buildSharedHeader(0x01, 'ES422734456'),
+      buildIdxRecord({
+        sequence: 1, year: 2026, month: 1, day: 13,
+        startFileExt: 29, startPacketOffset: 65530,
+        endFileExt: 0, endPacketOffset: 9,
+        mode: 0, treatPressureCmH2O: 12,
+      }),
+    );
+    const pkt = (s: number) => buildWaveformPacket({
+      sessionNumber: 1, year: 2026, month: 1, day: 13,
+      hour: 22, minute: 0, second: s, ipapCmH2O: 12, epapCmH2O: 12,
+    });
+    const tailPackets = [0, 1, 2, 3, 4, 5].map(pkt);
+    const headPackets = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15].map(pkt);
+    const blank = new Uint8Array(65530 * 256).fill(0xFF).buffer;
+
+    const result = parseBMCFiles([
+      { buffer: idx, path: `${serial}.idx` },
+      { buffer: concatBuffers(blank, ...tailPackets), path: `${serial}.029` },
+      { buffer: concatBuffers(...headPackets), path: `${serial}.000` },
+    ], serial);
+
+    expect(result.warnings).toEqual([]);
+    expect(result.sessions.length).toBe(1);
+    expect(result.sessions[0]!.durationSeconds).toBe(16);
+    expect(result.sessions[0]!.flowData.length).toBe(16 * 25);
   });
 });

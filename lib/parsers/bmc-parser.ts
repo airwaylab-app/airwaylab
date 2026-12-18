@@ -19,6 +19,8 @@ import type {
 // ── Constants ─────────────────────────────────────────────
 const PACKET_SIZE = 256;
 const PACKETS_PER_FILE = 65536; // 16 MB / 256 bytes
+const RING_FILE_COUNT = 30; // data files .000 through .029
+const RING_PACKET_COUNT = RING_FILE_COUNT * PACKETS_PER_FILE; // one full lap of the ring
 const SHARED_HEADER_SIZE = 2048; // 0x800
 const IDX_RECORD_SIZE = 512;
 const EVT_RECORD_SIZE = 32;
@@ -31,6 +33,13 @@ const BMC_MODES: BMCTherapyMode[] = [
 ];
 const MASK_TYPES = ['Full Face', 'Nasal', 'Nasal Pillow', 'Other'];
 
+export const BMC_PACKET_LOOP_BOUNDED = 'bmc_packet_loop_bounded';
+
+export interface BMCParseWarning {
+  checkpoint: string;
+  count: number;
+}
+
 // ── Main entry point ──────────────────────────────────────
 
 /**
@@ -41,7 +50,13 @@ const MASK_TYPES = ['Full Face', 'Nasal', 'Nasal Pillow', 'Other'];
 export function parseBMCFiles(
   files: { buffer: ArrayBuffer; path: string }[],
   serial: string
-): { sessions: ParsedSession[]; settings: Record<string, MachineSettings>; device: BMCDeviceInfo } {
+): {
+  sessions: ParsedSession[];
+  settings: Record<string, MachineSettings>;
+  device: BMCDeviceInfo;
+  /** Checkpoint name plus a count only, never a file name or raw error text. */
+  warnings: BMCParseWarning[];
+} {
   const lowerSerial = serial.toLowerCase();
 
   // Find files by extension
@@ -85,15 +100,18 @@ export function parseBMCFiles(
 
   // Parse waveform sessions
   const sessions: ParsedSession[] = [];
+  let boundedSessionCount = 0;
 
   if (idxRecords.length > 0 && dataFiles.size > 0) {
     // Gold strategy: use IDX pointers to locate sessions
-    for (const rec of idxRecords) {
+    for (const [recIndex, rec] of idxRecords.entries()) {
       try {
-        const sessionPackets = readPacketsForSession(
+        const { packets: sessionPackets, bounded } = readPacketsForSession(
           dataFiles, rec.startFileExt, rec.startPacketOffset,
-          rec.endFileExt, rec.endPacketOffset
+          rec.endFileExt, rec.endPacketOffset,
+          rec.endFileExt >= RING_FILE_COUNT ? nextRecordStart(idxRecords, recIndex) : null
         );
+        if (bounded) boundedSessionCount++;
         if (sessionPackets.length === 0) continue;
 
         // Detect sub-sessions within this day (gaps > 5 min)
@@ -124,7 +142,12 @@ export function parseBMCFiles(
     }
   }
 
-  return { sessions, settings, device };
+  const warnings: BMCParseWarning[] = [];
+  if (boundedSessionCount > 0) {
+    warnings.push({ checkpoint: BMC_PACKET_LOOP_BOUNDED, count: boundedSessionCount });
+  }
+
+  return { sessions, settings, device, warnings };
 }
 
 // ── IDX parser ────────────────────────────────────────────
@@ -265,24 +288,99 @@ function parsePacket(buffer: ArrayBuffer, offset: number): BMCPacket | null {
 
 // ── Waveform data reading ─────────────────────────────────
 
+/** Consecutive repeated-second packets that mean the device clock is frozen. */
+const FROZEN_CLOCK_RUN = 5;
+
+function ringPosition(fileExt: number, packetIdx: number): number {
+  return (fileExt * PACKETS_PER_FILE + packetIdx) % RING_PACKET_COUNT;
+}
+
+/**
+ * Ring position of the record that starts next after `rec`: the smallest
+ * positive ring distance from this record's start. Null when no other record
+ * starts at a different position.
+ */
+function nextRecordStart(
+  records: { startFileExt: number; startPacketOffset: number }[],
+  index: number
+): number | null {
+  const own = records[index]!;
+  const ownPos = ringPosition(own.startFileExt, own.startPacketOffset);
+  let best: number | null = null;
+  let bestDist = Infinity;
+  records.forEach((r, i) => {
+    if (i === index) return;
+    // A start file outside the 30-file ring is a corrupt pointer, not a boundary.
+    if (r.startFileExt >= RING_FILE_COUNT) return;
+    const pos = ringPosition(r.startFileExt, r.startPacketOffset);
+    const dist = (pos - ownPos + RING_PACKET_COUNT) % RING_PACKET_COUNT;
+    if (dist > 0 && dist < bestDist) { bestDist = dist; best = pos; }
+  });
+  return best;
+}
+
 function readPacketsForSession(
   dataFiles: Map<number, ArrayBuffer>,
   startFileExt: number,
   startPacketOffset: number,
   endFileExt: number,
-  endPacketOffset: number
-): BMCPacket[] {
+  endPacketOffset: number,
+  nextRecordStartPos: number | null = null
+): { packets: BMCPacket[]; bounded: boolean } {
   const packets: BMCPacket[] = [];
   let fileExt = startFileExt;
   let packetIdx = startPacketOffset;
+  let visited = 0;
+
+  // The end offset is a uint16 and always reachable, so only an end file
+  // extension outside the 30-file ring can be corrupt in a way that is never
+  // reached. On main that loops the ring until the 86,400-packet cap and
+  // duplicates the card's packets (and spins forever only when the ring holds
+  // no valid packet). Read this record forward only while the data stays
+  // continuous and only up to where the next recorded session starts, so other
+  // nights on the card are neither folded in nor counted twice (#293). Pauses
+  // inside the record are split afterwards by splitByGaps, as for a valid one.
+  const forwardOnly = endFileExt >= RING_FILE_COUNT;
+  let bounded = forwardOnly;
+  // Packets that repeat their predecessor's second wait here. A valid-pointer
+  // read keeps such packets, so they are kept once the clock moves on; five in
+  // a row mean a frozen clock and the run is dropped with the read stopped.
+  const sameSecond: BMCPacket[] = [];
+  let frozen = false;
 
   while (true) {
     const buffer = dataFiles.get(fileExt);
     if (!buffer) break;
 
+    if (
+      forwardOnly && nextRecordStartPos !== null && visited > 0 &&
+      ringPosition(fileExt, packetIdx) === nextRecordStartPos
+    ) break;
+
     const byteOffset = packetIdx * PACKET_SIZE;
     const packet = parsePacket(buffer, byteOffset);
-    if (packet) packets.push(packet);
+    if (forwardOnly) {
+      if (!packet) break;
+      const prev = sameSecond.length > 0
+        ? sameSecond[sameSecond.length - 1]
+        : packets[packets.length - 1];
+      if (prev) {
+        const gap = (packet.timestamp.getTime() - prev.timestamp.getTime()) / 1000;
+        // A backward clock ends the read. A repeated second is held back.
+        if (gap < 0) break;
+        if (gap === 0) {
+          sameSecond.push(packet);
+          if (sameSecond.length >= FROZEN_CLOCK_RUN) { frozen = true; break; }
+        } else {
+          packets.push(...sameSecond, packet);
+          sameSecond.length = 0;
+        }
+      } else {
+        packets.push(packet);
+      }
+    } else if (packet) {
+      packets.push(packet);
+    }
 
     // Check if we've reached the end
     if (fileExt === endFileExt && packetIdx >= endPacketOffset) break;
@@ -295,10 +393,19 @@ function readPacketsForSession(
     }
 
     // Safety: don't read more than 24 hours of data (86400 packets)
-    if (packets.length > 86400) break;
+    if (packets.length + sameSecond.length > 86400) break;
+
+    // Backstop: a session never spans more than one lap of the 30-file ring.
+    visited++;
+    if (visited >= RING_PACKET_COUNT) {
+      bounded = true;
+      break;
+    }
   }
 
-  return packets;
+  if (!frozen && sameSecond.length > 0) packets.push(...sameSecond);
+
+  return { packets, bounded };
 }
 
 function readAllPackets(dataFiles: Map<number, ArrayBuffer>): BMCPacket[] {
@@ -320,6 +427,13 @@ function readAllPackets(dataFiles: Map<number, ArrayBuffer>): BMCPacket[] {
 
 // ── Session assembly ──────────────────────────────────────
 
+/**
+ * Split a record's packets into sessions at a pause over 5 minutes, and also
+ * where the device clock steps back. A record read through valid IDX pointers
+ * keeps its packets in card order, so a clock set back mid-recording (a new
+ * machine whose clock was corrected a minute in) left the first packet later
+ * than the last one and gave the session a negative duration.
+ */
 function splitByGaps(packets: BMCPacket[]): BMCPacket[][] {
   if (packets.length === 0) return [];
 
@@ -328,7 +442,7 @@ function splitByGaps(packets: BMCPacket[]): BMCPacket[][] {
 
   for (let i = 1; i < packets.length; i++) {
     const gap = (packets[i]!.timestamp.getTime() - packets[i - 1]!.timestamp.getTime()) / 1000;
-    if (gap > SESSION_GAP_SECONDS) {
+    if (gap > SESSION_GAP_SECONDS || gap < 0) {
       if (current.length > 0) sessions.push(current);
       current = [];
     }
@@ -460,14 +574,25 @@ function idxToMachineSettings(rec: BMCIdxRecord, device: BMCDeviceInfo): Machine
   return {
     deviceModel: `${device.model} (${device.serial})`,
     epap: rec.treatPressure,
-    ipap: rec.mode === 'CPAP' ? rec.treatPressure : rec.treatPressure + 2, // approximate for non-bilevel
+    // #569: every displayed value must be READ, never invented. Bilevel modes
+    // report maxPressure, and pressureSupport below is already defined as
+    // maxPressure - treatPressure, so IPAP = maxPressure is the same measured
+    // reading, not a derivation. Non-bilevel modes have no separate IPAP;
+    // treatPressure is the machine's actual pressure setting. The previous
+    // "+2 cmH2O approximate" guess shipped a made-up number as extracted.
+    ipap: rec.mode === 'S' || rec.mode === 'S/T' || rec.mode === 'AutoS'
+      ? rec.maxPressure
+      : rec.treatPressure,
     pressureSupport: rec.mode === 'S' || rec.mode === 'S/T' || rec.mode === 'AutoS'
       ? rec.maxPressure - rec.treatPressure
       : 0,
     papMode: rec.mode,
     riseTime: null,
-    trigger: 'N/A',
-    cycle: 'N/A',
+    // BMC devices do not report trigger/cycle sensitivity. null = absent;
+    // the old not-applicable placeholder strings read as present values to
+    // every consumer (#569).
+    trigger: null,
+    cycle: null,
     easyBreathe: false,
     rampEnabled: rec.rampTime !== null,
     rampTime: rec.rampTime,

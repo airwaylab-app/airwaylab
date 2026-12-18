@@ -1,128 +1,38 @@
-# AirwayLab
+# AirwayLab Engine
 
-[![CI](https://github.com/airwaylab-app/airwaylab/actions/workflows/ci.yml/badge.svg)](https://github.com/airwaylab-app/airwaylab/actions/workflows/ci.yml)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL%203.0-blue.svg)](LICENSE)
-[![Demo](https://img.shields.io/badge/Demo-airwaylab.app-brightgreen)](https://airwaylab.app)
-[![Privacy](https://img.shields.io/badge/Privacy-Data%20Never%20Leaves%20Your%20Device-blueviolet)]()
+This is the code that reads PAP (CPAP/BiPAP) SD-card files and computes the breath and flow metrics
+AirwayLab shows: the device parsers and the breath and flow analysis engines. The current list of
+supported devices is on [airwaylab.app](https://airwaylab.app).
 
-Free, open-source airway analysis dashboard for PAP therapy users. See what your machine can't show you — flow limitation, breathing instability, oxygen patterns — all in your browser.
+The hosted app is private and can run ahead of the engine version published
+here. This repo is an export of the engine only, published at each engine
+version: no dashboard, no accounts, no billing, no server routes. Oximetry and
+ring-to-machine alignment are part of the private app and are not in this repo.
 
-[Try the demo →](https://airwaylab.app/analyze?demo) · [Live site →](https://airwaylab.app)
+Engine version 0.13.0, last synced 2026-12-18.
 
-## What it does
+## What it computes
 
-AirwayLab reads the raw flow waveform from your ResMed SD card and runs four independent analysis engines — entirely in your browser.
+Each metric is explained in plain language, with its inputs, formula, colour bands, references and
+limits, on the [methodology page](https://airwaylab.app/about/methodology).
 
-| Engine | What it measures |
-|--------|-----------------|
-| **Glasgow Index** | 9-component breath shape scoring (skew, flat top, spike, etc.) on a 0–9 scale |
-| **WAT (Wobble Analysis Tool)** | FL Score, Regularity (Sample Entropy), Periodicity (FFT spectral analysis) |
-| **NED Analysis** | Peak-to-mid inspiratory flow ratio with automated RERA detection |
-| **Oximetry Pipeline** | 17-metric SpO2 and heart rate framework from Viatom/Checkme O2 Max CSV |
+| Metric family | Code | Methodology |
+|---------------|------|-------------|
+| Breath detection | `lib/analyzers/` (each engine keeps its own segmenter) | [How breaths are found](https://airwaylab.app/about/methodology#breath-detection) |
+| Glasgow Index | `lib/analyzers/glasgow-index.ts` | [Glasgow Index](https://airwaylab.app/about/methodology#glasgow-index) |
+| WAT: FL Score, Regularity, Periodicity | `lib/analyzers/wat-engine.ts` | [WAT scores](https://airwaylab.app/about/methodology#wat) |
+| NED, Flatness Index, RERA-like sequences | `lib/analyzers/ned-engine.ts` | [NED family](https://airwaylab.app/about/methodology#ned) |
+| Estimated Arousal Index | `lib/analyzers/ned-engine.ts` | [Estimated Arousal Index](https://airwaylab.app/about/methodology#estimated-arousal-index) |
+| Flow-based hypopneas | `lib/analyzers/ned-engine.ts` | [Hypopneas](https://airwaylab.app/about/methodology#estimated-rdi) |
+| BiPAP settings metrics | `lib/analyzers/settings-engine.ts` | [BiPAP settings](https://airwaylab.app/about/methodology#bipap-settings) |
+| Device files (EDF and vendor formats) | `lib/parsers/` | [Device numbers vs computed numbers](https://airwaylab.app/about/methodology#device-vs-computed) |
 
-## Features
+## Limitations
 
-- Interactive dashboard with per-night drill-down
-- Multi-night trend analysis with per-metric drill-down
-- Night heatmap for visual pattern recognition
-- Rule-based clinical insights with traffic light thresholds
-- Export to CSV, JSON, PDF, and forum-ready text
-- Built-in demo mode with realistic synthetic data
-- localStorage persistence (30-day history)
-- Therapy change date marker for before/after comparison
-
-## Why AirwayLab exists
-
-Your PAP machine collects detailed breath-by-breath data every night. Most of it goes unanalysed. Clinicians typically check AHI and move on, but AHI misses flow limitation, RERAs, and breathing pattern instability — the things that explain why you might still feel exhausted with an AHI under 5.
-
-AirwayLab makes that data visible. It's free because we believe therapy insight should be accessible to everyone. It's open source because we believe you should be able to verify what happens with your medical data. It runs in your browser because your data is yours.
-
-## Privacy first
-
-- **All core analysis happens in your browser** — your sleep data never leaves your device by default
-- No cookies, no fingerprinting, no tracking pixels
-- Optional server features (AI insights, cloud storage, data contribution) require explicit opt-in consent
-- Fully auditable open-source code (GPL-3.0)
-
-## Supported devices
-
-| Device | Status |
-|--------|--------|
-| ResMed AirSense 10 | ✅ Fully supported |
-| ResMed AirCurve 10 (VPAP) | ✅ Fully supported |
-| ResMed AirSense 11 | ⚠️ Experimental |
-
-## How AirwayLab Compares
-
-| Feature | AirwayLab | OSCAR | SleepHQ | myAir |
-|---------|-----------|-------|---------|-------|
-| Price | Free | Free | Free / $150yr Pro | Free |
-| Platform | Web (any device) | Desktop | Web + Mobile | Mobile |
-| Install required | No | Yes | No | Yes (app) |
-| Data stays local | ✅ Yes | ✅ Yes | ❌ Cloud | ❌ Cloud |
-| Flow limitation engines | 4 (Glasgow, WAT, NED, Oximetry) | 1 | Basic | None |
-| Breath shape scoring | ✅ Glasgow Index | ❌ | ❌ | ❌ |
-| RERA detection | ✅ Automated | Manual | ❌ | ❌ |
-| Multi-manufacturer | ResMed only | Multi | ResMed focus | ResMed only |
-| Open source | ✅ GPL-3.0 | ✅ GPL-3.0 | ❌ | ❌ |
-
-*AirwayLab is designed to complement OSCAR, not replace it.*
-
-## Getting started
-
-### Hosted version
-
-Visit [airwaylab.app](https://airwaylab.app) — no install needed.
-
-### Local development
-
-```bash
-git clone https://github.com/airwaylab-app/airwaylab.git
-cd airwaylab
-npm install
-npm run dev
-```
-
-Open [http://localhost:3000](http://localhost:3000).
-
-### Tests
-
-```bash
-npm test
-```
-
-## Tech stack
-
-- **Framework:** Next.js 14, TypeScript (strict)
-- **Styling:** Tailwind CSS + shadcn/ui (with @base-ui/react)
-- **Charts:** Recharts 3.8
-- **Processing:** Web Workers for non-blocking analysis
-- **Testing:** Vitest + Testing Library
-- **Fonts:** IBM Plex Sans + JetBrains Mono
-
-## Contributing
-
-Open an issue before submitting large PRs. We especially welcome help with:
-
-- AirSense 11 parser improvements
-- Philips Respironics device support
-- Additional pulse oximeter formats
-- Internationalisation (i18n)
-
-## Support AirwayLab
-
-If AirwayLab helps you understand your therapy data:
-
-- ⭐ **Star this repo** — it helps others discover the project
-- 🐛 **Report bugs** — [open an issue](https://github.com/airwaylab-app/airwaylab/issues)
-- 💬 **Share your results** — post on [r/SleepApnea](https://reddit.com/r/SleepApnea) or [ApneaBoard](https://apneaboard.com)
-- 🔧 **Contribute** — PRs welcome, especially for device support
-
-## Community
-
-- [ApneaBoard Forum](https://www.apneaboard.com/)
-- [r/SleepApnea](https://www.reddit.com/r/SleepApnea/)
-- [r/CPAP](https://www.reddit.com/r/CPAP/)
+None of the flow-derived scores have been calibrated against polysomnography or against a scored
+sleep study. The thresholds are our working cut-offs, not clinical reference ranges. The full
+list of known limitations is on the methodology page under
+[known limitations](https://airwaylab.app/about/methodology#limitations).
 
 ## License
 
@@ -130,6 +40,26 @@ GPL-3.0. See [LICENSE](LICENSE).
 
 The Glasgow Index engine is based on [DaveSkvn's Glasgow Index](https://github.com/DaveSkvn/GlasgowIndex) (GPL-3.0).
 
-## Disclaimer
+## Running the tests
+
+```bash
+npm install
+npm test
+```
+
+## Reporting problems
+
+- **A scoring error in this engine:** open an issue in this repository. Engine changes are made in
+  the private app repo and reach this repo with the next export, so the fix shows up here at the
+  next engine version.
+- **A problem with the app at airwaylab.app:** use [airwaylab.app/contact](https://airwaylab.app/contact).
+- **Never attach SD-card files, screenshots with personal details or anyone's night data to a public
+  issue.** If a report needs real files, say so in the issue and email them to dev@airwaylab.app.
+
+## Scope
 
 AirwayLab is **not** a medical device. It is **not** FDA or CE cleared. All analysis is for **informational and educational purposes only**. Always discuss results with your sleep physician before making therapy changes.
+
+Methodology, metric definitions and limitations (including where an analyzer
+has not been validated against a scored sleep study) live on the website:
+<https://airwaylab.app/about/methodology>.

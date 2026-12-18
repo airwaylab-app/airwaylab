@@ -3,7 +3,10 @@ import {
   extractFolderDate,
   extractPLDFilenameDate,
   groupByNight,
+  groupSessionsByNight,
   filterBRPFiles,
+  filterBRPFilesByName,
+  MIN_BRP_SIZE_BYTES,
   filterPLDFiles,
   filterSA2Files,
   filterCSLFiles,
@@ -309,6 +312,40 @@ describe('filterBRPFiles', () => {
 });
 
 // ---------------------------------------------------------------------------
+// filterBRPFilesByName (#169 — name-only, no size gate)
+// ---------------------------------------------------------------------------
+
+describe('filterBRPFilesByName', () => {
+  it('matches BRP/FLW by name regardless of size (where filterBRPFiles would drop them)', () => {
+    const small = [
+      makeFile('20260315_220000_BRP.edf', '/a/20260315_220000_BRP.edf', 10_000),
+      makeFile('FLW.edf', '/a/FLW.edf', MIN_BRP_SIZE_BYTES), // exactly at the gate
+    ];
+    // filterBRPFiles drops both (size gate); the name-only filter keeps them, so
+    // the upload path can tell "present but too short" from "not present at all".
+    expect(filterBRPFiles(small)).toHaveLength(0);
+    expect(filterBRPFilesByName(small)).toHaveLength(2);
+  });
+
+  it('still excludes non-flow files', () => {
+    const files = [
+      makeFile('STR.edf', '/a/STR.edf', 10),
+      makeFile('EVE.edf', '/a/EVE.edf', 10),
+    ];
+    expect(filterBRPFilesByName(files)).toHaveLength(0);
+  });
+
+  it('filterBRPFiles is the name filter plus the size gate (no behaviour drift)', () => {
+    const files = [
+      makeFile('BRP.edf', '/a/BRP.edf', MIN_BRP_SIZE_BYTES + 1),
+      makeFile('brp.edf', '/b/brp.edf', 10_000),
+    ];
+    expect(filterBRPFilesByName(files)).toHaveLength(2);
+    expect(filterBRPFiles(files)).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // filterSA2Files
 // ---------------------------------------------------------------------------
 
@@ -499,6 +536,69 @@ describe('findIdentificationFile', () => {
     });
   });
 
+  it('prefers Identification.json over CurrentSettings.json in either list order (#1863)', () => {
+    const idJson = { name: 'Identification.json', path: 'Card/Identification.json' };
+    const current = { name: 'CurrentSettings.json', path: 'Card/SETTINGS/CurrentSettings.json' };
+    expect(findIdentificationFile([idJson, current])).toEqual(idJson);
+    expect(findIdentificationFile([current, idJson])).toEqual(idJson);
+  });
+
+  it('prefers Identification.tgt over Identification.json and CurrentSettings.json in any order (#1863)', () => {
+    const tgt = { name: 'Identification.tgt', path: 'Card/Identification.tgt' };
+    const idJson = { name: 'Identification.json', path: 'Card/Identification.json' };
+    const current = { name: 'CurrentSettings.json', path: 'Card/SETTINGS/CurrentSettings.json' };
+    for (const order of [[current, idJson, tgt], [idJson, current, tgt], [tgt, current, idJson]]) {
+      expect(findIdentificationFile(order)).toEqual(tgt);
+    }
+  });
+
+  describe('with the chosen STR.edf (#1863)', () => {
+    const tenStr = { name: 'STR.edf', path: 'Cards/Ten/STR.edf' };
+    const tenTgt = { name: 'Identification.tgt', path: 'Cards/Ten/Identification.tgt' };
+    const elevenStr = { name: 'STR.edf', path: 'Cards/Eleven/STR.edf' };
+    const elevenJson = { name: 'Identification.json', path: 'Cards/Eleven/Identification.json' };
+    const elevenCurrent = { name: 'CurrentSettings.json', path: 'Cards/Eleven/SETTINGS/CurrentSettings.json' };
+
+    it('two cards in one list, either order: each STR gets its own card identity', () => {
+      for (const files of [
+        [tenStr, tenTgt, elevenStr, elevenJson],
+        [elevenJson, elevenStr, tenTgt, tenStr],
+      ]) {
+        expect(findIdentificationFile(files, tenStr)).toEqual(tenTgt);
+        expect(findIdentificationFile(files, elevenStr)).toEqual(elevenJson);
+      }
+    });
+
+    it('a card with only CurrentSettings.json keeps its own, not the other card tgt', () => {
+      const files = [tenTgt, tenStr, elevenCurrent, elevenStr];
+      expect(findIdentificationFile(files, elevenStr)).toEqual(elevenCurrent);
+    });
+
+    it('within the card the fixed preference holds, either file order', () => {
+      expect(findIdentificationFile([elevenCurrent, elevenJson, elevenStr], elevenStr)).toEqual(elevenJson);
+      expect(findIdentificationFile([elevenJson, elevenCurrent, elevenStr], elevenStr)).toEqual(elevenJson);
+    });
+
+    it('a single card still resolves in both file orders, with a parent folder, case and backslashes', () => {
+      const str = { name: 'str.edf', path: 'Parent\\Card\\str.edf' };
+      const id = { name: 'IDENTIFICATION.JSON', path: 'Parent\\Card\\IDENTIFICATION.JSON' };
+      const cur = { name: 'currentsettings.json', path: 'Parent\\Card\\Settings\\currentsettings.json' };
+      expect(findIdentificationFile([str, cur, id], str)).toEqual(id);
+      expect(findIdentificationFile([id, cur, str], str)).toEqual(id);
+      expect(findIdentificationFile([cur, str], str)).toEqual(cur);
+    });
+
+    it('a card with no identity file of its own falls back to the whole upload', () => {
+      expect(findIdentificationFile([tenStr, elevenJson], tenStr)).toEqual(elevenJson);
+    });
+
+    it('a card at the upload root works', () => {
+      const str = { name: 'STR.edf', path: 'STR.edf' };
+      const id = { name: 'Identification.tgt', path: 'Identification.tgt' };
+      expect(findIdentificationFile([str, id, elevenJson], str)).toEqual(id);
+    });
+  });
+
   it('prefers identification.tgt over currentsettings.json when both present', () => {
     const files = [
       { name: 'Identification.tgt', path: '/a/Identification.tgt' },
@@ -508,5 +608,46 @@ describe('findIdentificationFile', () => {
       name: 'Identification.tgt',
       path: '/a/Identification.tgt',
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// groupSessionsByNight (header-only stubs, #531 / #766)
+// ---------------------------------------------------------------------------
+
+describe('groupSessionsByNight', () => {
+  const inputs: Array<[string, Date]> = [
+    // DATALOG folder date wins regardless of clock time
+    ['SD/DATALOG/20250110/20250111_031500_BRP.edf', new Date(2025, 0, 11, 3, 15)],
+    ['SD/DATALOG/20250110/20250110_223000_BRP.edf', new Date(2025, 0, 10, 22, 30)],
+    // year-folder layout: filename date, before noon rolls back a day
+    ['SD/DATALOG/2025/20250112_021000_BRP.edf', new Date(2025, 0, 12, 2, 10)],
+    ['SD/DATALOG/2025/20250112_230000_BRP.edf', new Date(2025, 0, 12, 23, 0)],
+    // no date in the path at all: hour rule on the recording date
+    ['SD/misc/BRP.edf', new Date(2025, 0, 14, 19, 45)],
+    ['SD/misc/other_BRP.edf', new Date(2025, 0, 15, 5, 20)],
+  ];
+
+  it('assigns header-only stubs to the same nights, in the same order, as groupByNight on full EDFFiles', () => {
+    const full = groupByNight(inputs.map(([p, d]) => makeEDF(p, d)));
+    const plan = groupSessionsByNight(inputs.map(([filePath, recordingDate]) => ({ filePath, recordingDate })));
+
+    expect(plan.map((g) => g.nightDate)).toEqual(full.map((g) => g.nightDate));
+    plan.forEach((g, i) => {
+      expect(g.sessions.map((s) => s.filePath)).toEqual(full[i]!.sessions.map((s) => s.filePath));
+    });
+    // Sanity on the rules themselves, so a silent change in determineSleepNight cannot hide.
+    expect(plan.map((g) => g.nightDate)).toEqual(['2025-01-14', '2025-01-12', '2025-01-11', '2025-01-10']);
+  });
+
+  it('returns the same stub object references, not clones', () => {
+    const stub = { filePath: 'SD/DATALOG/20250110/BRP.edf', recordingDate: new Date(2025, 0, 10, 22, 0) };
+    const plan = groupSessionsByNight([stub]);
+    expect(plan[0]!.sessions[0]).toBe(stub);
+  });
+
+  it('groupByNight is groupSessionsByNight with T = EDFFile', () => {
+    const edfs = inputs.map(([p, d]) => makeEDF(p, d));
+    expect(groupByNight(edfs)).toEqual(groupSessionsByNight(edfs));
   });
 });

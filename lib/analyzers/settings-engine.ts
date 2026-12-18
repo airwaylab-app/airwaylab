@@ -5,6 +5,7 @@
 // ============================================================
 
 import type { SettingsMetrics } from '../types';
+import { scaledSamples } from './ned-engine';
 
 // --- Helpers ---
 
@@ -64,7 +65,20 @@ function detectPressures(pressureData: Float32Array): DetectedPressures | null {
     const p = pressureData[i]!;
     if (p > 3 && p < 30) valid.push(p);
   }
-  if (valid.length < 1000) return null;
+  if (valid.length < 1000) {
+    // #569 diagnostic (log only, no behaviour change): plenty of samples with
+    // almost none inside the physical 3-30 cmH2O window means the channel is
+    // likely in raw device units (e.g. BMC uint16), not that pressure data is
+    // missing. Without this line the null return reads as "no data" and the
+    // unit mismatch stays invisible.
+    if (pressureData.length >= 1000 && valid.length < pressureData.length * 0.01) {
+      console.error('[settings-engine] pressure samples outside physical window, probable unit mismatch, metrics skipped', {
+        totalSamples: pressureData.length,
+        inWindow: valid.length,
+      });
+    }
+    return null;
+  }
 
   valid.sort((a, b) => a - b);
   const epap = valid[Math.floor(valid.length * 0.10)]!;
@@ -126,7 +140,24 @@ export function computeSettingsMetrics(
   // Pressure thresholds
   const pressRiseThreshold = epap + 0.15 * ps;
   const pressIpapThreshold = epap + 0.90 * ps;
-  const pressCycleThreshold = epap + 0.50 * ps;
+
+  // #415 cycle-timing constants (proposal defaults, Demian: 'ship the
+  // improvement'). Cycling is scored from WHEN the machine departs the IPAP
+  // plateau relative to the flow zero-crossing — a statement about the
+  // machine's cycle decision — instead of the old fixed-window mean over the
+  // descent, which read the descent SHAPE and flagged ~88% of breaths late on
+  // smooth Easy-Breathe waveforms whose ramp takes ~200ms (measured on a real
+  // AirCurve night, issue #415).
+  // The plateau floor is computed PER BREATH in the loop below (breathIpap - 0.5),
+  // not from the session IPAP — see the cycle-timing block (#423).
+  const plateauSustainSamples = Math.max(1, Math.round(0.04 * samplingRate));
+  const lateCycleMs = 50; // departure later than this after the zero-crossing
+  const prematureCycleMs = 300; // departure earlier than this before it
+  // Minimum sample counts below were hardcoded 25 Hz sample counts; rescaled
+  // by samplingRate/25 (ned-engine.ts scaledSamples) so they still gate on
+  // the same real-world duration off-reference-rate.
+  const minExpStartSamples = scaledSamples(5, samplingRate);
+  const minInspSamples = scaledSamples(2, samplingRate);
 
   // Step 2: Smooth flow for zero-crossing detection
   const smoothed = smoothFlow(flowData, samplingRate);
@@ -178,7 +209,7 @@ export function computeSettingsMetrics(
         break;
       }
     }
-    if (expStartRel === null || expStartRel < 5) continue;
+    if (expStartRel === null || expStartRel < minExpStartSamples) continue;
 
     // Validate inspiration
     const inspLen = expStartRel;
@@ -209,7 +240,7 @@ export function computeSettingsMetrics(
     }
 
     // Auto-trigger: pressure already above rise threshold at flow onset
-    if (inspLen > 2 && pressureData[start]! > pressRiseThreshold) {
+    if (inspLen > minInspSamples && pressureData[start]! > pressRiseThreshold) {
       autoTriggers++;
     }
 
@@ -224,42 +255,36 @@ export function computeSettingsMetrics(
     const dwellPct = inspLen > 0 ? (atIpapCount / inspLen * 100) : 0;
     ipapDwellPcts.push(dwellPct);
 
-    // Premature cycle: pressure drops below cycle threshold while flow still >25% peak
-    const flowThreshold = 0.25 * peakFlow;
-    let pressDropSample: number | null = null;
-    const searchStart = Math.max(Math.floor(inspLen / 3), 0);
-    for (let k = inspLen - 1; k > searchStart; k--) {
-      if (pressureData[start + k]! < pressCycleThreshold &&
-          k > 0 && pressureData[start + k - 1]! >= pressCycleThreshold) {
-        pressDropSample = k;
-        break;
-      }
+    // Cycle timing (#415, #423): score each breath against ITS OWN delivered
+    // IPAP, not a session-wide P90. On ASV/iVAPS the machine sets pressure
+    // support per breath (e.g. PS 3-11), so a single session IPAP would put a
+    // fixed plateau floor near the high-support breaths and leave every
+    // lower-support breath below it and unscored. Each breath's own inspiratory
+    // peak is the correct plateau reference (Demian, #423 review).
+    let breathIpap = epap;
+    for (let k = start; k < start + inspLen; k++) {
+      if (pressureData[k]! > breathIpap) breathIpap = pressureData[k]!;
     }
-    if (pressDropSample !== null && pressDropSample < inspLen) {
-      // Check remaining flow after pressure drop
-      let remainingFlowSum = 0;
-      let remainingCount = 0;
-      for (let k = pressDropSample; k < inspLen; k++) {
-        remainingFlowSum += flowData[start + k]!;
-        remainingCount++;
+    // Only score breaths that actually received meaningful support (mirrors the
+    // session-level PS >= 1 guard) — a near-EPAP breath has no IPAP plateau to
+    // depart, preserving the 'no plateau, no cycle-timing statement' intent.
+    if (breathIpap - epap >= 1.0) {
+      const breathPlateauFloor = breathIpap - 0.5; // cmH2O below THIS breath's IPAP
+      const expAbsStart = start + expStartRel;
+      // lastPlateau = last sample at or above this breath's plateau floor;
+      // everything after it is below by construction, so the departure is
+      // sustained if enough below-floor samples remain.
+      let lastPlateau = -1;
+      for (let k = start; k < end; k++) {
+        if (pressureData[k]! >= breathPlateauFloor) lastPlateau = k;
       }
-      if (remainingCount > 0 && (remainingFlowSum / remainingCount) > flowThreshold) {
-        prematureCycles++;
-      }
-    }
-
-    // Late cycle: pressure still high in first 100ms of expiration
-    const expAbsStart = start + expStartRel;
-    const expAbsEnd = end;
-    const expLen = expAbsEnd - expAbsStart;
-    if (expLen > 3) {
-      const checkSamples = Math.min(Math.floor(0.1 * samplingRate), expLen);
-      let earlyExpPressSum = 0;
-      for (let k = 0; k < checkSamples; k++) {
-        earlyExpPressSum += pressureData[expAbsStart + k]!;
-      }
-      if (checkSamples > 0 && (earlyExpPressSum / checkSamples) > pressCycleThreshold) {
-        lateCycles++;
+      if (lastPlateau >= 0 && end - lastPlateau - 1 >= plateauSustainSamples) {
+        const departureMs = ((lastPlateau + 1 - expAbsStart) / samplingRate) * 1000;
+        if (departureMs > lateCycleMs) {
+          lateCycles++;
+        } else if (departureMs < -prematureCycleMs) {
+          prematureCycles++;
+        }
       }
     }
 

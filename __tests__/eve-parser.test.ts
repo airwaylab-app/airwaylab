@@ -11,7 +11,87 @@ function readFixture(relativePath: string): ArrayBuffer {
   return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
 }
 
+/**
+ * Build a minimal valid EDF+ Annotations buffer containing machine event TALs,
+ * for the #1018 record-count-repair matrix. Follows the same TAL format as
+ * buildCSLBuffer in csl-parser.test.ts.
+ */
+function buildEVEBuffer(
+  events: { onset: number; duration: number | null | ''; label: string }[],
+  options?: {
+    numDataRecords?: number;
+    recordDuration?: number;
+    /** Write this raw string into the numDataRecords header field instead of the
+     * true record count, for a header that lies about how many records the
+     * buffer holds. */
+    headerRecordsOverride?: string;
+    /** Zero-filled bytes appended after the last complete record, to test that a
+     * partial trailing record is ignored rather than counted. */
+    extraTrailingBytes?: number;
+    /** Which physical data record carries the annotation bytes (default: the
+     * last record) — placing the event in the last record makes "recovering
+     * extra records" observable: an under-recovered count would miss it. */
+    eventRecordIndex?: number;
+  }
+): ArrayBuffer {
+  const numDataRecords = options?.numDataRecords ?? 1;
+  const recordDuration = options?.recordDuration ?? 3600;
+
+  const annotParts: string[] = [`+0\x14\x14\x00`];
+  for (const ev of events) {
+    // duration null writes a TAL with no \x15duration field (#544)
+    // duration '' writes an empty \x15 field (+onset\x15\x14label\x14)
+    const dur = ev.duration === null ? '' : `\x15${ev.duration}`;
+    annotParts.push(`+${ev.onset}${dur}\x14${ev.label}\x14\x00`);
+  }
+  const annotBytes = new TextEncoder().encode(annotParts.join(''));
+  const paddedSize = Math.ceil(annotBytes.length / 2) * 2;
+
+  const numSignals = 1;
+  const headerBytes = 256 + numSignals * 256;
+  const samplesPerRecord = paddedSize / 2;
+  const dataSize = numDataRecords * paddedSize;
+  const totalSize = headerBytes + dataSize + (options?.extraTrailingBytes ?? 0);
+
+  const buf = new ArrayBuffer(totalSize);
+  const view = new Uint8Array(buf);
+  const encoder = new TextEncoder();
+
+  function writeField(offset: number, value: string, length: number): void {
+    view.set(encoder.encode(value.padEnd(length).slice(0, length)), offset);
+  }
+
+  writeField(0, '0', 8);
+  writeField(168, '01.01.26', 8);
+  writeField(176, '22.00.00', 8);
+  writeField(184, String(headerBytes), 8);
+  writeField(192, 'EDF+C', 44);
+  writeField(236, options?.headerRecordsOverride ?? String(numDataRecords), 8);
+  writeField(244, String(recordDuration), 8);
+  writeField(252, String(numSignals), 4);
+
+  const sigBase = 256;
+  writeField(sigBase, 'EDF Annotations ', 16);
+  writeField(sigBase + 216, String(samplesPerRecord), 8);
+
+  const eventRecordIndex = options?.eventRecordIndex ?? numDataRecords - 1;
+  view.set(annotBytes, headerBytes + eventRecordIndex * paddedSize);
+
+  return buf;
+}
+
 describe('EVE Parser', () => {
+  it('collects unmapped annotation labels for diagnostics without changing the events (#1087)', () => {
+    const buffer = buildEVEBuffer([
+      { onset: 10, duration: 12, label: 'Obstructive Apnea' },
+      { onset: 40, duration: 5, label: 'Some New Event' },
+    ]);
+    const unknown = new Set<string>();
+    const withCollector = parseEVE(buffer, unknown);
+    expect(withCollector).toEqual(parseEVE(buffer));
+    expect([...unknown]).toEqual(['Some New Event']);
+  });
+
   describe('parseEVE — Obstructive Apnea fixture', () => {
     it('extracts Obstructive Apnea events with correct onset and duration', () => {
       const buffer = readFixture('20260111/20260111_210642_EVE.edf');
@@ -139,6 +219,96 @@ describe('EVE Parser', () => {
       for (const event of events) {
         expect(validTypes).toContain(event.type);
       }
+    });
+  });
+
+  describe('parseEVE: duration-less annotations (#544)', () => {
+    it('counts a hypopnea with no duration field, with an unknown (null) duration', () => {
+      const events = parseEVE(
+        buildEVEBuffer([
+          { onset: 120, duration: 15, label: 'Obstructive Apnea' },
+          { onset: 300, duration: null, label: 'Hypopnea' },
+          { onset: 600, duration: null, label: 'Central Apnea' },
+        ])
+      );
+      expect(events.map((e) => e.type)).toEqual(['obstructive-apnea', 'hypopnea', 'central-apnea']);
+      expect(events[1]).toMatchObject({ onsetSec: 300, durationSec: null, rawLabel: 'Hypopnea' });
+      expect(events[2]!.durationSec).toBeNull();
+      expect(events[0]!.durationSec).toBe(15);
+    });
+
+    it('keeps an event whose duration field is present but empty, with a null duration', () => {
+      const events = parseEVE(buildEVEBuffer([{ onset: 400, duration: '', label: 'Hypopnea' }]));
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: 'hypopnea', onsetSec: 400, durationSec: null });
+    });
+
+    it('still skips the timekeeping TAL, which has no duration and no label', () => {
+      const events = parseEVE(buildEVEBuffer([{ onset: 50, duration: null, label: 'Hypopnea' }]));
+      expect(events).toHaveLength(1);
+      expect(events[0]!.onsetSec).toBe(50);
+    });
+  });
+
+  describe('parseEVE — #1018 record-count repair', () => {
+    const actualRecords = 20;
+    // The event lives in the LAST physical record, so an under-recovered
+    // count would miss it entirely — a direct probe of the derived count.
+    const lastRecordEvent = [{ onset: 100, duration: 10, label: 'Obstructive Apnea' }];
+
+    it('recovers the event when the header says -1 (unknown)', () => {
+      const events = parseEVE(buildEVEBuffer(lastRecordEvent, {
+        numDataRecords: actualRecords,
+        headerRecordsOverride: '-1',
+      }));
+      expect(events).toHaveLength(1);
+      expect(events[0]!.type).toBe('obstructive-apnea');
+    });
+
+    it('recovers the event when the header says 0', () => {
+      const events = parseEVE(buildEVEBuffer(lastRecordEvent, {
+        numDataRecords: actualRecords,
+        headerRecordsOverride: '0',
+      }));
+      expect(events).toHaveLength(1);
+    });
+
+    it('treats a non-numeric header value as unknown and derives from file size', () => {
+      const events = parseEVE(buildEVEBuffer(lastRecordEvent, {
+        numDataRecords: actualRecords,
+        headerRecordsOverride: 'abcdefgh',
+      }));
+      expect(events).toHaveLength(1);
+    });
+
+    it('recovers extra records when the header undercounts by a whole-record surplus', () => {
+      const events = parseEVE(buildEVEBuffer(lastRecordEvent, {
+        numDataRecords: actualRecords,
+        headerRecordsOverride: '5',
+      }));
+      expect(events).toHaveLength(1);
+    });
+
+    it('ignores a partial trailing record beyond the last whole record', () => {
+      const events = parseEVE(buildEVEBuffer(lastRecordEvent, {
+        numDataRecords: actualRecords,
+        headerRecordsOverride: '-1',
+        extraTrailingBytes: 1,
+      }));
+      // The event is still in the last WHOLE record, unaffected by the
+      // ignored partial trailing bytes.
+      expect(events).toHaveLength(1);
+    });
+
+    it('leaves an over-declared header on the existing truncation path (unchanged)', () => {
+      // Buffer only physically holds `actualRecords`; header claims far more.
+      // The existing annotEnd > buffer.byteLength guard still stops the loop
+      // safely once past the last real record.
+      const events = parseEVE(buildEVEBuffer(lastRecordEvent, {
+        numDataRecords: actualRecords,
+        headerRecordsOverride: String(actualRecords + 50),
+      }));
+      expect(events).toHaveLength(1);
     });
   });
 });

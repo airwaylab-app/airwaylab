@@ -1,23 +1,26 @@
 cff-version: 1.2.0
-title: AirwayLab
+title: AirwayLab Engine
 message: >-
-  If you use AirwayLab in your research, please cite it using
-  the metadata from this file.
+  If you use the AirwayLab engine in your research, please cite it
+  using the metadata from this file.
 type: software
 authors:
   - name: AirwayLab Team
     website: https://airwaylab.app
 repository-code: https://github.com/airwaylab-app/airwaylab
-url: https://airwaylab.app
+url: https://airwaylab.app/about/methodology
+version: '0.13.0'
+date-released: '2026-12-18'
 abstract: >-
-  AirwayLab is a free, open-source PAP therapy analysis tool
-  that detects flow limitation, RERAs, and breathing instability
-  from ResMed SD card data. It runs four research-grade analysis
-  engines (Glasgow Index, WAT, NED, Oximetry) entirely in the
-  browser, with no data transmitted by default. AirwayLab scores
-  9 breath shape components on a 0-1 scale, computes population-level
-  flow limitation percentages, detects per-breath negative effort
-  dependence, and provides a 17-metric oximetry framework.
+  The AirwayLab engine is the open-source (GPL-3.0) analysis
+  library behind airwaylab.app. It reads PAP SD-card data and
+  computes flow-shape and breathing-pattern metrics, including
+  the Glasgow Index, WAT and NED. Oximetry analysis is part of
+  the private app and is not included. These metrics have not
+  been validated against scored sleep studies. It is not a
+  medical device and
+  is for informational and educational purposes only. Methodology
+  and limitations: https://airwaylab.app/about/methodology
 keywords:
   - CPAP
   - BiPAP
@@ -25,16 +28,9 @@ keywords:
   - sleep apnea
   - flow limitation
   - Glasgow Index
-  - UARS
-  - upper airway resistance syndrome
-  - RERA
-  - respiratory effort related arousal
+  - WAT
   - NED
   - negative effort dependence
-  - oximetry
   - EDF
-  - ResMed
   - sleep-disordered breathing
-  - browser-based analysis
-  - privacy-first
 license: GPL-3.0

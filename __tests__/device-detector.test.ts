@@ -49,6 +49,39 @@ describe('detectDeviceType', () => {
     expect(result.bmcSerial).toBe('12345678');
   });
 
+  it('identifies BMC when the serial starts with letters, as on a RESmart G3 A20 (#2274)', () => {
+    const files = [
+      makeFile('AB123456.000', 'AB123456.000', 16777216),
+      makeFile('AB123456.027', 'AB123456.027', 16777216),
+      makeFile('AB123456.IDX', 'AB123456.IDX', 36000),
+      makeFile('AB123456.USR', 'AB123456.USR', 1000000),
+      makeFile('AB123456.EVT', 'AB123456.EVT', 250000),
+    ];
+    const result = detectDeviceType(files);
+    expect(result.deviceType).toBe('bmc');
+    expect(result.bmcSerial).toBe('AB123456');
+  });
+
+  it('identifies a letter-prefixed BMC serial from .USR + .000 alone', () => {
+    const files = [
+      makeFile('AB123456.000', 'AB123456.000', 16777216),
+      makeFile('AB123456.USR', 'AB123456.USR', 1000000),
+    ];
+    const result = detectDeviceType(files);
+    expect(result.deviceType).toBe('bmc');
+    expect(result.bmcSerial).toBe('AB123456');
+  });
+
+  it('does not take a base without digits for a BMC serial', () => {
+    const files = [
+      makeFile('config.idx', 'config.idx'),
+      makeFile('config.000', 'config.000'),
+      makeFile('config.usr', 'config.usr'),
+    ];
+    const result = detectDeviceType(files);
+    expect(result.deviceType).toBe('unknown');
+  });
+
   it('returns unknown for unrecognised file structure', () => {
     const files = [
       makeFile('data.bin', 'data.bin', 100000),
@@ -81,6 +114,28 @@ describe('detectDeviceType', () => {
     ];
     const result = detectDeviceType(files);
     expect(result.deviceType).toBe('resmed');
+  });
+
+  it('identifies PRS1 from the P-Series folder + properties.txt', () => {
+    const files = [
+      makeFile('properties.txt', 'P-Series/12345678/properties.txt'),
+      makeFile('00000064.005', 'P-Series/12345678/P1/00000064.005', 50000),
+    ];
+    const result = detectDeviceType(files);
+    expect(result.deviceType).toBe('prs1');
+    expect(result.deviceLabel).toBe('Philips Respironics (PRS1)');
+  });
+
+  it('identifies PRS1 from the Pn/<sessionid>.NNN layout alone', () => {
+    const files = [makeFile('00000064.005', 'P-Series/12345678/P1/00000064.005', 50000)];
+    const result = detectDeviceType(files);
+    expect(result.deviceType).toBe('prs1');
+  });
+
+  it('still identifies PRS1 when only PROP.BIN (encrypted DreamStation 2) is present — exclusion happens in the parser, not detection', () => {
+    const files = [makeFile('PROP.BIN', 'P-Series/12345678/PROP.BIN')];
+    const result = detectDeviceType(files);
+    expect(result.deviceType).toBe('prs1');
   });
 });
 

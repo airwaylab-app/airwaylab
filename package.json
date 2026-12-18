@@ -1,78 +1,17 @@
 {
-  "name": "airwaylab",
-  "version": "1.2.3",
+  "name": "airwaylab-engine",
+  "version": "0.0.0",
   "private": true,
-  "engines": {
-    "node": "20.x"
-  },
   "scripts": {
-    "dev": "next dev",
-    "build": "node scripts/check-version.mjs && next build --webpack",
-    "start": "next start",
-    "lint": "eslint .",
-    "lint:mutations": "node scripts/check-no-mutation-or.mjs",
-    "check": "tsc --noEmit && eslint . && vitest run",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "test:e2e": "playwright test",
-    "knip": "knip",
-    "analyze": "ANALYZE=true next build --webpack",
-    "prepare": "husky"
+    "test": "vitest run"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.78.0",
-    "@base-ui/react": "^1.2.0",
-    "@sentry/nextjs": "^10.42.0",
-    "@supabase/ssr": "^0.9.0",
-    "@supabase/supabase-js": "^2.98.0",
-    "@upstash/ratelimit": "^2.0.8",
-    "@upstash/redis": "^1.37.0",
-    "@vercel/speed-insights": "^2.0.0",
-    "class-variance-authority": "^0.7.1",
-    "clsx": "^2.1.1",
-    "lucide-react": "^0.577.0",
-    "neverthrow": "^8.2.0",
-    "next": "16.2.6",
-    "posthog-js": "^1.369.3",
-    "react": "^19.2.4",
-    "react-dom": "^19.2.4",
-    "recharts": "^3.8.0",
-    "stripe": "^20.4.1",
-    "tailwind-merge": "^3.5.0",
-    "tailwindcss-animate": "^1.0.7",
-    "zod": "^4.3.6"
-  },
-  "overrides": {
-    "ws": "8.20.1"
-  },
-  "lint-staged": {
-    "*.{ts,tsx,js,jsx}": [
-      "eslint --fix"
-    ]
+    "fflate": "^0.8.3"
   },
   "devDependencies": {
-    "@commitlint/cli": "^20.5.0",
-    "@commitlint/config-conventional": "^20.5.0",
-    "@next/bundle-analyzer": "^16.2.1",
-    "@playwright/test": "^1.58.2",
-    "@testing-library/dom": "^10.4.1",
-    "@testing-library/jest-dom": "^6.9.1",
-    "@testing-library/react": "^16.3.2",
     "@types/node": "^20",
-    "@types/react": "^19.2.14",
-    "@types/react-dom": "^19.2.3",
-    "eslint": "^9.39.4",
-    "eslint-config-next": "^16.2.1",
-    "husky": "^9.1.7",
-    "jsdom": "^28.1.0",
-    "knip": "^5.88.0",
-    "lint-staged": "^16.3.2",
-    "postcss": "8.5.10",
-    "postcss-load-config": "^6.0.1",
-    "shadcn": "^4.0.0",
-    "tailwindcss": "^3.4.1",
     "typescript": "^5",
-    "vitest": "^4.0.18"
+    "vitest": "~4.1.11"
   }
 }

@@ -165,4 +165,72 @@ describe('NED Engine', () => {
       expect(result.nedMean).toBeGreaterThan(0);
     });
   });
+
+  // #292 finding 7: nedMedian took the upper middle value on an even breath
+  // count. Each synthetic breath peaks at 20 on its first sample and then
+  // holds 20 - 20 * ned / 100, so the flow at 50% of Ti gives exactly that NED.
+  describe('nedMedian (#292)', () => {
+    function makeBreathsWithNed(neds: number[]): Float32Array {
+      const insp = 40;
+      const exp = 40;
+      const flow: number[] = [0];
+      for (const ned of neds) {
+        flow.push(20);
+        for (let i = 1; i < insp; i++) flow.push(20 - (20 * ned) / 100);
+        for (let i = 0; i < exp; i++) flow.push(-15);
+      }
+      // Closes the last expiration without starting another breath.
+      flow.push(5, 5);
+      return new Float32Array(flow);
+    }
+
+    it('averages the two middle values on an even breath count', () => {
+      const result = computeNED(makeBreathsWithNed([90, 0, 95, 5]), 25);
+      expect(result.breathCount).toBe(4);
+      expect(result.nedMedian).toBe(47.5);
+    });
+
+    it('keeps the middle value on an odd breath count', () => {
+      const result = computeNED(makeBreathsWithNed([90, 0, 5]), 25);
+      expect(result.breathCount).toBe(3);
+      expect(result.nedMedian).toBe(5);
+    });
+  });
+
+  // #636 Blocking 2: minInspSamples/M-shape thresholds were hardcoded 25 Hz
+  // sample counts, rejecting every breath at 5 Hz (Löwenstein Prisma's real
+  // rate). Rescaled by samplingRate/25 (ned-engine.ts scaledSamples).
+  describe('sample-rate scaling (#636 Blocking 2)', () => {
+    it('is bit-identical at 25 Hz (the reference rate) after the time-base rescale', () => {
+      // Pinned against this exact input's output before the rescale landed —
+      // at samplingRate 25 the scale factor is exactly 1, so every value
+      // below must be unchanged.
+      const data = makeSineWave(60, 25);
+      const result = computeNED(data, 25);
+      expect(result.breathCount).toBe(14);
+      expect(result.nedMean).toBe(0.13);
+      expect(result.nedMedian).toBe(0.2);
+      expect(result.nedP95).toBe(0.2);
+      expect(result.fiMean).toBe(0.64);
+      expect(result.h1NedMean).toBe(0.17);
+      expect(result.h2NedMean).toBe(0.08);
+    });
+
+    it('detects breaths at 5 Hz with a realistic 1.6s inspiration (old hardcoded 10-sample/2.0s threshold rejected all of these)', () => {
+      const samplingRate = 5;
+      const periodSec = 3.2; // 1.6s inspiration + 1.6s expiration
+      const period = periodSec * samplingRate; // 16 samples
+      const total = 60 * samplingRate;
+      const data = new Float32Array(total);
+      for (let i = 0; i < total; i++) {
+        const phase = (i % period) / period;
+        data[i] =
+          phase < 0.5
+            ? 20 * Math.sin(Math.PI * (phase / 0.5))
+            : -15 * Math.sin(Math.PI * ((phase - 0.5) / 0.5));
+      }
+      const result = computeNED(data, samplingRate);
+      expect(result.breathCount).toBeGreaterThan(0);
+    });
+  });
 });

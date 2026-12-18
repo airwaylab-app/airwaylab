@@ -245,4 +245,52 @@ describe('Settings Engine', () => {
     expect(result!.breathCount).toBeGreaterThan(10);
     expect(result!.breathCount).toBeLessThan(40); // some breaths may be filtered
   });
+
+  // The expStartRel/inspLen per-breath gates were hardcoded 25 Hz sample
+  // counts (5 and 2 samples), rescaled by samplingRate/25 (ned-engine.ts
+  // scaledSamples) so they gate on the same real-world duration off the
+  // reference rate.
+  describe('sample-rate scaling (raw sample-index gates)', () => {
+    it('is bit-identical at 25 Hz (the reference rate) after the rescale', () => {
+      // Pinned against this exact input's output on the pre-rescale code
+      // (git stash of lib/analyzers/settings-engine.ts, computed once) —
+      // at samplingRate 25 the scale factor is exactly 1, so every value
+      // below must be unchanged.
+      const flow = makeSineFlow(120, SR, 15);
+      const pressure = makeBiPAPPressure(flow, SR, 10, 17, 100);
+      const result = computeSettingsMetrics(flow, pressure, SR);
+
+      expect(result).not.toBeNull();
+      expect(result!.breathCount).toBe(28);
+      expect(result!.epapDetected).toBe(10);
+      expect(result!.ipapDetected).toBe(17);
+      expect(result!.psDetected).toBe(7);
+      expect(result!.triggerDelayMedianMs).toBe(160);
+      expect(result!.autoTriggerPct).toBe(0);
+      expect(result!.tiMedianMs).toBe(2000);
+      expect(result!.teMedianMs).toBe(2000);
+      expect(result!.ieRatio).toBe(1);
+      expect(result!.timeAtIpapMedianMs).toBe(1680);
+      expect(result!.ipapDwellMedianPct).toBe(84);
+      expect(result!.prematureCyclePct).toBe(0);
+      expect(result!.lateCyclePct).toBe(0);
+      expect(result!.endExpPressureMean).toBe(10);
+      expect(result!.tidalVolumeMedianMl).toBe(636);
+      expect(result!.tidalVolumeCv).toBe(0);
+      expect(result!.minuteVentProxy).toBe(572.8);
+    });
+
+    it('detects breaths at 5 Hz on the same trace', () => {
+      // Same generator/params as the 25 Hz trace above (300s instead of
+      // 120s so detectPressures clears its own >=1000-valid-sample floor
+      // at the lower rate — unrelated to the sample-index gates under test).
+      const SR5 = 5;
+      const flow = makeSineFlow(300, SR5, 15);
+      const pressure = makeBiPAPPressure(flow, SR5, 10, 17, 100);
+      const result = computeSettingsMetrics(flow, pressure, SR5);
+
+      expect(result).not.toBeNull();
+      expect(result!.breathCount).toBeGreaterThan(0);
+    });
+  });
 });

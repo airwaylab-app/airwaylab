@@ -47,14 +47,15 @@ export function computeNED(
   samplingRate: number,
   machineHypopneaEvents?: MachineHypopneaSummary[]
 ): NEDResults {
-  const breaths = detectBreaths(flowData, samplingRate);
+  const { accepted: breaths, amplitudeSeries } = detectBreaths(flowData, samplingRate);
 
   if (breaths.length === 0) {
     return emptyNEDResults();
   }
 
-  // Compute per-breath metrics
-  for (const breath of breaths) {
+  // Compute per-breath metrics for the full amplitude series (a superset of
+  // the accepted breaths, shared references — each breath computed once).
+  for (const breath of amplitudeSeries) {
     computeBreathMetrics(breath, samplingRate);
   }
 
@@ -66,12 +67,23 @@ export function computeNED(
 
   const totalSeconds = flowData.length / samplingRate;
 
-  // Hypopnea & amplitude stability detection (v0.7.0+)
-  const amplitudeDetection = detectHypopneas(breaths, samplingRate);
-  const stability = computeAmplitudeStability(breaths, samplingRate, totalSeconds);
+  // Hypopnea & amplitude stability detection (v0.7.0+). These run over the
+  // AMPLITUDE series (accepted + sub-gate breath-slot candidates) so genuine
+  // near-apneic nadirs stay visible to them even when the #399 gate excludes
+  // those breaths from the NED/FL statistics (panel amendment, #421).
+  const amplitudeDetection = detectHypopneas(amplitudeSeries, samplingRate);
+  const stability = computeAmplitudeStability(amplitudeSeries, samplingRate, totalSeconds);
 
-  // Resolve hypopnea source: machine-preferred, algorithm-fallback
+  // Resolve hypopnea source: machine-preferred, algorithm-fallback.
+  // Events the machine wrote without a duration (#544) count like every other
+  // machine hypopnea, so the count and index match the H flags on the graph.
+  // With no duration there is no window to check, so they are left out of the
+  // NED visibility check: on a night where no machine hypopnea has a duration,
+  // nothing is checked and the NED share is 0 of 0.
   const machineEvents = machineHypopneaEvents ?? [];
+  const timedMachineEvents = machineEvents.filter(
+    (e): e is MachineHypopneaSummary & { durationSec: number } => e.durationSec !== null
+  );
   const useMachine = machineEvents.length > 0;
 
   let hypopneaMetrics: {
@@ -80,6 +92,7 @@ export function computeNED(
     source: 'machine' | 'algorithm';
     nedInvisibleCount: number;
     nedInvisiblePct: number;
+    nedCheckedCount: number;
     meanDropPct: number;
     meanDurationS: number;
     h1Index: number;
@@ -90,7 +103,9 @@ export function computeNED(
 
   if (useMachine) {
     // Machine path: use device-reported count
-    const machineNedCheck = checkNedVisibilityForMachineEvents(machineEvents, breaths, samplingRate);
+    // NED visibility of machine events is judged against the full amplitude
+    // series: the event's own breaths may sit below the #399 gate.
+    const machineNedCheck = checkNedVisibilityForMachineEvents(timedMachineEvents, amplitudeSeries, samplingRate);
     const midTimeSec = totalSeconds / 2;
     let h1Count = 0;
     let h2Count = 0;
@@ -105,9 +120,12 @@ export function computeNED(
       index: totalHours > 0 ? round2(machineEvents.length / totalHours) : 0,
       source: 'machine',
       nedInvisibleCount: machineNedCheck.nedInvisibleCount,
-      nedInvisiblePct: machineEvents.length > 0
-        ? round2((machineNedCheck.nedInvisibleCount / machineEvents.length) * 100)
+      // Share of the events whose duration is known: an event with no
+      // duration has no window to check, so it is not counted as invisible.
+      nedInvisiblePct: timedMachineEvents.length > 0
+        ? round2((machineNedCheck.nedInvisibleCount / timedMachineEvents.length) * 100)
         : 0,
+      nedCheckedCount: timedMachineEvents.length,
       meanDropPct: 0, // not available on machine path
       meanDurationS: 0, // not available on machine path
       h1Index: halfHours > 0 ? round2(h1Count / halfHours) : 0,
@@ -128,6 +146,7 @@ export function computeNED(
       source: 'algorithm',
       nedInvisibleCount: nedInvisible,
       nedInvisiblePct: events.length > 0 ? round2((nedInvisible / events.length) * 100) : 0,
+      nedCheckedCount: events.length,
       meanDropPct: events.length > 0
         ? round2(mean(events.map((e) => e.dropPct)))
         : 0,
@@ -154,11 +173,73 @@ export function computeNED(
 
 // ============================================================
 // Breath detection using zero-crossing
+//
+// #399/#400: bare zero-crossing segmentation admitted between-breath
+// baseline oscillation both as its own "breath" (phantom breaths: the old
+// absolute floor of 0.1 L/min is no gate against a 30-60 L/min physiologic
+// peak) and as the leading edge of the next real breath (early-onset
+// mis-segmentation). Candidates are now gated by a RELATIVE amplitude
+// threshold and their onsets refined against a confirmation floor.
+//
+// Clinically signed numbers (Demian, 2026-07-17, issue #399):
+//   - onset confirmation floor: max(0.5 L/min, 5% of rolling median qPeak)
+//   - acceptance gate: qPeak >= 10% of rolling median qPeak
+//   - rolling baseline: accepted breaths from the last 120s (min 5);
+//     night-level P75 of all candidates bootstraps the first breaths
+//     (P75, not median: phantoms can outnumber real breaths, so the raw
+//     median may sit in the noise population).
+//
+// Review-panel amendment (#421): an amplitude-only gate cannot tell a
+// cardiogenic phantom from a SEVERE near-apneic breath, so sub-gate
+// candidates are split by duration. Phantoms are short humps BETWEEN
+// breaths (typically 0.4-0.8s); a genuine hypopneic breath occupies a
+// normal breath slot (Ti >= 1s). Sub-gate candidates with Ti >= 1s stay
+// visible to the AMPLITUDE detectors (hypopneas, brief obstructions,
+// amplitude stability) so nadirs are never erased, while staying out of
+// the accepted list that drives NED/FL/RERA/shape statistics. Short
+// sub-gate candidates (the phantoms) stay invisible everywhere.
 // ============================================================
-function detectBreaths(flowData: Float32Array, samplingRate: number): Breath[] {
-  const breaths: Breath[] = [];
-  const minInspSamples = 10; // minimum inspiration length
-  const minQPeak = 0.1; // minimum peak flow (L/min)
+
+const ONSET_FLOOR_LMIN = 0.5;
+const ONSET_CONFIRM_FRACTION = 0.05;
+const AMPLITUDE_GATE_FRACTION = 0.1;
+const BASELINE_WINDOW_SEC = 120;
+const BASELINE_MIN_BREATHS = 5;
+const BREATH_SLOT_MIN_TI_SEC = 1.0;
+
+// The breath-segmentation sample-count constants below were calibrated
+// against 25 Hz ResMed flow; REFERENCE_RATE + scaledSamples rescale them to
+// the same physical duration at any rate (Löwenstein Prisma records flow at
+// 5 Hz, #636), mirroring glasgow-index.ts's timeBaseFor. At samplingRate 25
+// the scale factor is exactly 1, so output stays bit-identical.
+const REFERENCE_RATE = 25; // Hz the original constants were calibrated at
+const MIN_INSP_SAMPLES = 10; // minimum inspiration length, 0.4 s at 25 Hz
+const M_SHAPE_MIN_SAMPLES = 12; // 0.48 s at 25 Hz
+
+export function scaledSamples(referenceSamples: number, samplingRate: number): number {
+  const rate = Number.isFinite(samplingRate) && samplingRate > 0 ? samplingRate : REFERENCE_RATE;
+  return Math.max(1, Math.round((referenceSamples * rate) / REFERENCE_RATE));
+}
+
+interface BreathCandidate {
+  inspStart: number;
+  inspEnd: number;
+  expStart: number;
+  expEnd: number;
+}
+
+interface DetectedBreaths {
+  /** Gate-passing breaths: drive NED/FL/RERA/EAI and the night summary. */
+  accepted: Breath[];
+  /** accepted + sub-gate breath-slot candidates, in time order: drive the
+   *  amplitude detectors (hypopneas, brief obstructions, stability). */
+  amplitudeSeries: Breath[];
+}
+
+/** Pass 1: raw zero-crossing segments (the pre-#399 segmentation, minus metrics). */
+function collectBreathCandidates(flowData: Float32Array, samplingRate: number): BreathCandidate[] {
+  const candidates: BreathCandidate[] = [];
+  const minInspSamples = scaledSamples(MIN_INSP_SAMPLES, samplingRate);
 
   let i = 0;
   const len = flowData.length;
@@ -184,35 +265,94 @@ function detectBreaths(flowData: Float32Array, samplingRate: number): Breath[] {
     while (expEnd < len - 1 && flowData[expEnd]! <= 0) expEnd++;
     if (expEnd >= len - 1) break;
 
-    // Extract inspiratory flow segment
-    const inspFlow = flowData.subarray(inspStart, inspEnd);
+    candidates.push({ inspStart, inspEnd, expStart, expEnd });
+  }
 
-    // Find peak flow
-    let qPeak = 0;
-    for (let j = 0; j < inspFlow.length; j++) {
-      if (inspFlow[j]! > qPeak) qPeak = inspFlow[j]!;
+  return candidates;
+}
+
+function detectBreaths(flowData: Float32Array, samplingRate: number): DetectedBreaths {
+  const minInspSamples = scaledSamples(MIN_INSP_SAMPLES, samplingRate);
+
+  const candidates = collectBreathCandidates(flowData, samplingRate);
+  if (candidates.length === 0) return { accepted: [], amplitudeSeries: [] };
+
+  // Night-level bootstrap anchor for the first breaths.
+  const sortedPeaks = candidates
+    .map((c) => {
+      let q = 0;
+      for (let j = c.inspStart; j < c.inspEnd; j++) {
+        if (flowData[j]! > q) q = flowData[j]!;
+      }
+      return q;
+    })
+    .sort((a, b) => a - b);
+  const bootstrapAnchor = sortedPeaks[Math.min(sortedPeaks.length - 1, Math.floor(sortedPeaks.length * 0.75))]!;
+
+  const accepted: Breath[] = [];
+  const amplitudeSeries: Breath[] = [];
+  // Rolling window of accepted breaths (onset time + peak) for the baseline.
+  const window: { tSec: number; qPeak: number }[] = [];
+
+  for (const c of candidates) {
+    const tSec = c.inspStart / samplingRate;
+    while (window.length > 0 && tSec - window[0]!.tSec > BASELINE_WINDOW_SEC) window.shift();
+
+    let baseline: number;
+    if (window.length >= BASELINE_MIN_BREATHS) {
+      baseline = median(window.map((w) => w.qPeak));
+    } else if (accepted.length >= BASELINE_MIN_BREATHS) {
+      // Window starved (e.g. after an apneic gap): fall back to the last
+      // accepted breaths rather than the night-level anchor.
+      baseline = median(accepted.slice(-BASELINE_MIN_BREATHS).map((b) => b.qPeak));
+    } else {
+      baseline = bootstrapAnchor;
     }
 
-    if (qPeak < minQPeak) continue;
+    // Peak flow within the raw candidate (first maximum, as before).
+    let qPeak = 0;
+    let peakIdx = c.inspStart;
+    for (let j = c.inspStart; j < c.inspEnd; j++) {
+      if (flowData[j]! > qPeak) {
+        qPeak = flowData[j]!;
+        peakIdx = j;
+      }
+    }
+
+    // Onset refinement: walk BACK from the peak to the last sample at or
+    // below the confirmation floor. When leading oscillation merged into
+    // this segment, that sample sits in the valley between the oscillation
+    // hump and the true rise; on a clean breath no such sample exists and
+    // the onset stays at the zero crossing. (Searching forward for the
+    // first sample above the floor would stop at the oscillation hump.)
+    // Skipped when the whole excursion sits below the floor (a deep
+    // hypopneic breath must not be truncated to its own peak).
+    const confirmThreshold = Math.max(ONSET_FLOOR_LMIN, ONSET_CONFIRM_FRACTION * baseline);
+    let onset = c.inspStart;
+    if (qPeak > confirmThreshold) {
+      for (let j = peakIdx; j > c.inspStart; j--) {
+        if (flowData[j - 1]! <= confirmThreshold) {
+          onset = j;
+          break;
+        }
+      }
+    }
+
+    const inspFlow = flowData.subarray(onset, c.inspEnd);
+    if (inspFlow.length < minInspSamples) continue;
 
     // Flow at 50% of Ti
     const midIdx = Math.floor(inspFlow.length / 2);
     const qMid = inspFlow[midIdx]!;
 
-    // Time to peak
-    let peakIdx = 0;
-    for (let j = 1; j < inspFlow.length; j++) {
-      if (inspFlow[j]! > inspFlow[peakIdx]!) peakIdx = j;
-    }
-
     const ti = inspFlow.length / samplingRate;
-    const tPeakTi = ti > 0 ? (peakIdx / samplingRate) / ti : 0;
+    const tPeakTi = ti > 0 ? ((peakIdx - onset) / samplingRate) / ti : 0;
 
-    breaths.push({
-      inspStart,
-      inspEnd,
-      expStart,
-      expEnd,
+    const breath: Breath = {
+      inspStart: onset,
+      inspEnd: c.inspEnd,
+      expStart: c.expStart,
+      expEnd: c.expEnd,
       inspFlow,
       qPeak,
       qMid,
@@ -222,16 +362,27 @@ function detectBreaths(flowData: Float32Array, samplingRate: number): Breath[] {
       fi: 0,
       isMShape: false,
       isEarlyPeakFL: false,
-    });
+    };
+
+    if (qPeak >= AMPLITUDE_GATE_FRACTION * baseline) {
+      accepted.push(breath);
+      amplitudeSeries.push(breath);
+      window.push({ tSec: onset / samplingRate, qPeak });
+    } else if (ti >= BREATH_SLOT_MIN_TI_SEC) {
+      // Sub-gate but breath-length: a candidate deep hypopneic breath.
+      // Visible to the amplitude detectors only (panel amendment, #421).
+      amplitudeSeries.push(breath);
+    }
+    // Short sub-gate candidates are phantoms: invisible everywhere.
   }
 
-  return breaths;
+  return { accepted, amplitudeSeries };
 }
 
 // ============================================================
 // Per-breath metric computation
 // ============================================================
-function computeBreathMetrics(breath: Breath, _samplingRate: number): void {
+function computeBreathMetrics(breath: Breath, samplingRate: number): void {
   const { inspFlow, qPeak, qMid, tPeakTi } = breath;
 
   // NED = (Qpeak - Qmid) / Qpeak × 100
@@ -246,7 +397,7 @@ function computeBreathMetrics(breath: Breath, _samplingRate: number): void {
   breath.fi = qPeak > 0 ? meanFlow / qPeak : 0;
 
   // M-shape detection: valley < 80% Qpeak between 25-75% Ti
-  breath.isMShape = detectMShape(inspFlow, qPeak);
+  breath.isMShape = detectMShape(inspFlow, qPeak, samplingRate);
 
   // Early peak FL: Tpeak/Ti > 0.45
   breath.isEarlyPeakFL = tPeakTi > 0.45;
@@ -256,9 +407,9 @@ function computeBreathMetrics(breath: Breath, _samplingRate: number): void {
 // M-shape detection
 // Bi-modal inspiration with valley < 80% of Qpeak in middle 50%
 // ============================================================
-function detectMShape(inspFlow: Float32Array, qPeak: number): boolean {
+function detectMShape(inspFlow: Float32Array, qPeak: number, samplingRate: number): boolean {
   const len = inspFlow.length;
-  if (len < 12) return false;
+  if (len < scaledSamples(M_SHAPE_MIN_SAMPLES, samplingRate)) return false;
 
   const start25 = Math.floor(len * 0.25);
   const end75 = Math.floor(len * 0.75);
@@ -618,7 +769,7 @@ function detectHypopneas(
 // ============================================================
 
 function checkNedVisibilityForMachineEvents(
-  machineEvents: MachineHypopneaSummary[],
+  machineEvents: readonly { onsetSec: number; durationSec: number }[],
   breaths: Breath[],
   samplingRate: number
 ): { nedInvisibleCount: number } {
@@ -727,6 +878,7 @@ function summarize(
     source: 'machine' | 'algorithm';
     nedInvisibleCount: number;
     nedInvisiblePct: number;
+    nedCheckedCount: number;
     meanDropPct: number;
     meanDurationS: number;
     h1Index: number;
@@ -750,7 +902,9 @@ function summarize(
   const sortedNED = [...neds].sort((a, b) => a - b);
 
   const nedMean = mean(neds);
-  const nedMedian = sortedNED[Math.floor(sortedNED.length / 2)]!;
+  // median() averages the two middle values on an even breath count; picking
+  // sortedNED[length / 2] took the upper one alone (#292).
+  const nedMedian = median(neds);
   const nedP95 = sortedNED[Math.floor(sortedNED.length * 0.95)]!;
 
   // Classification percentages
@@ -819,6 +973,7 @@ function summarize(
     hypopneaSource: hypopneaMetrics?.source ?? 'algorithm',
     hypopneaNedInvisibleCount: hypopneaMetrics?.nedInvisibleCount ?? 0,
     hypopneaNedInvisiblePct: hypopneaMetrics?.nedInvisiblePct ?? 0,
+    hypopneaNedCheckedCount: hypopneaMetrics?.nedCheckedCount ?? 0,
     hypopneaMeanDropPct: hypopneaMetrics?.meanDropPct ?? 0,
     hypopneaMeanDurationS: hypopneaMetrics?.meanDurationS ?? 0,
     hypopneaH1Index: hypopneaMetrics?.h1Index ?? 0,
@@ -894,6 +1049,7 @@ function emptyNEDResults(): NEDResults {
     hypopneaSource: 'algorithm',
     hypopneaNedInvisibleCount: 0,
     hypopneaNedInvisiblePct: 0,
+    hypopneaNedCheckedCount: 0,
     hypopneaMeanDropPct: 0,
     hypopneaMeanDurationS: 0,
     hypopneaH1Index: 0,
