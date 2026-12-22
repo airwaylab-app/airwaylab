@@ -9,7 +9,7 @@ here. This repo is an export of the engine only, published at each engine
 version: no dashboard, no accounts, no billing, no server routes. Oximetry and
 ring-to-machine alignment are part of the private app and are not in this repo.
 
-Engine version 0.13.0, last synced 2026-12-18.
+Engine version 0.13.0, last synced 2026-12-22.
 
 ## What it computes
 

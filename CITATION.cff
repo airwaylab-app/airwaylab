@@ -10,7 +10,7 @@ authors:
 repository-code: https://github.com/airwaylab-app/airwaylab
 url: https://airwaylab.app/about/methodology
 version: '0.13.0'
-date-released: '2026-12-18'
+date-released: '2026-12-22'
 abstract: >-
   The AirwayLab engine is the open-source (GPL-3.0) analysis
   library behind airwaylab.app. It reads PAP SD-card data and
